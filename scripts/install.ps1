@@ -14,7 +14,7 @@
         throw "$dest already exists. Start it from there or install in a new directory."
     }
 
-    $stage = New-Item -ItemType Directory -Path (Join-Path $PWD ".decision-mcp-$([guid]::NewGuid())")
+    $stage = New-Item -ItemType Directory -Path (Join-Path $PWD ".decision-mcp.$([guid]::NewGuid())")
     try {
         Write-Host "Downloading Decision MCP $version for Windows x64"
         $zip = Join-Path $stage.FullName $file

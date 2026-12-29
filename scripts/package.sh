@@ -41,7 +41,9 @@ esac
 mv "$stage/$archive" dist/
 cd dist
 if command -v sha256sum >/dev/null; then
-    sha256sum "$archive" > SHA256SUMS
+    # Git Bash defaults to a '*' binary marker. Match the Linux release manifest.
+    checksum=$(sha256sum "$archive")
+    printf '%s  %s\n' "${checksum%% *}" "$archive" > SHA256SUMS
     sha256sum -c SHA256SUMS
 else
     shasum -a 256 "$archive" > SHA256SUMS
