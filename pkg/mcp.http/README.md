@@ -35,7 +35,7 @@ Package {
             name: "mcp.http"
             source: .Git {
                 url: "https://github.com/Mentioum/decision-mcp.git"
-                tag: "v0.2.0"
+                tag: "v0.2.1"
                 path: "pkg/mcp.http"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]

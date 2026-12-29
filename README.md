@@ -29,7 +29,7 @@ Decision models take a state (text or JSON) and typed questions (`noul` yes/no, 
 
 ## 1. Run Clef 2 with llama.cpp
 
-Only the machine hosting the model needs `llama.cpp` and weights.
+Only the machine hosting the model needs `llama.cpp` and weights. Already have a Decision MCP URL? [Connect your agents](#3-connect-your-agents).
 
 1. **Install `llama.cpp`** — follow the [llama.cpp install guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/install.md) (Homebrew, Nix, Winget, conda-forge) or download a binary from [llama.cpp releases](https://github.com/ggml-org/llama.cpp/releases). You need a recent build with `/v1/systemone` support (`b13298`+).
 2. **Pick a Clef 2 quant for your RAM** (from [`ggml-org/Clef-2-GGUF`](https://huggingface.co/ggml-org/Clef-2-GGUF), Apache 2.0):
@@ -45,9 +45,7 @@ Only the machine hosting the model needs `llama.cpp` and weights.
 3. **Start `llama-server`** (loopback only—it auto-downloads the model + projector and sleeps when idle):
 
 ```sh
-llama-server --host 127.0.0.1 --port 8080 --alias clef-2 \
-  -hf ggml-org/Clef-2-GGUF:Q4_K_M \
-  --sleep-idle-seconds 60 --no-ui
+llama-server --host 127.0.0.1 --port 8080 --alias clef-2 -hf ggml-org/Clef-2-GGUF:Q4_K_M --sleep-idle-seconds 60 --no-ui
 ```
 
 Swap `Q4_K_M` for `Q8_0` if you want the larger quant. If you want GPU tuning, larger context (`--ctx-size`/`--batch-size`/`--ubatch-size` set equally), or a background service, ask your agent to tune it for your hardware.
@@ -56,27 +54,41 @@ Swap `Q4_K_M` for `Q8_0` if you want the larger quant. If you want GPU tuning, l
 
 ## 2. Run Decision MCP
 
-Run Decision MCP on the same machine as `llama-server`. It's a single binary with no runtime dependencies.
+Install [Decision MCP v0.2.1](https://github.com/Mentioum/decision-mcp/releases/tag/v0.2.1) on the **same machine as `llama-server`**. No Blood compiler, Python or admin access is needed. The installers verify the download and create `decision-mcp-0.2.1` in the current directory.
 
-On Linux (x86-64), download the release and bind it to your **[Tailscale](https://tailscale.com)** IP so all your devices can reach it privately:
+### Linux and macOS
+
+One command picks the right build for Linux x86-64, Linux ARM64 or Apple Silicon.
 
 ```sh
-mkdir -p decision-mcp && cd decision-mcp
-curl -fsSL https://github.com/Mentioum/decision-mcp/releases/download/v0.2.0/decision-mcp-linux-x86_64.tar.gz \
-  | tar -xz --strip-components=1
+curl -fsSL https://github.com/Mentioum/decision-mcp/releases/download/v0.2.1/install.sh | sh
+```
+
+Start the gateway on your **[Tailscale](https://tailscale.com)** IP so your other devices can reach it privately.
+
+```sh
+cd decision-mcp-0.2.1
 ./decision-mcp --bind "$(tailscale ip -4)" --rubrics examples
 ```
 
-It prints your MCP URL: `http://<tailscale-ip>:8188/mcp`.
+### Windows x64 preview
 
-- **No Tailscale?** Use `--bind 127.0.0.1` for local-only, or your LAN IP (e.g. `--bind 192.168.1.25`) on a trusted LAN. Never expose it to the public internet.
-- **Want macOS/source builds, running at login, or Tailscale Serve HTTPS?** See [INSTALL.md](INSTALL.md) or ask your agent.
+Download the [Windows ZIP](https://github.com/Mentioum/decision-mcp/releases/download/v0.2.1/decision-mcp-windows-x86_64.zip) and choose **Extract All**, or use the [PowerShell installer](INSTALL.md#windows-x64-preview). Open PowerShell in the folder containing `decision-mcp.exe`.
+
+```powershell
+.\decision-mcp.exe --bind (tailscale ip -4) --rubrics examples
+```
+
+The gateway prints your MCP URL, such as `http://<tailscale-ip>:8188/mcp`. Leave it running. To restart, repeat the start command from the same folder.
+
+- **No Tailscale?** Use `--bind 127.0.0.1` for local-only access or the server's private LAN address, for example `--bind 192.168.1.25`. Anyone who can reach the gateway can use it by default. Keep it off the public internet.
+- [Direct downloads, requirements and checksums](INSTALL.md#downloads) · [Build from source](INSTALL.md#build-from-source) · [Run at login](INSTALL.md#run-in-the-background-linux) · [Private HTTPS](INSTALL.md#private-https-with-tailscale-serve)
 
 ---
 
 ## 3. Connect your agents
 
-Point any Streamable HTTP MCP client on your tailnet at `http://<tailscale-ip>:8188/mcp` (or `http://127.0.0.1:8188/mcp` on the same machine).
+Choose **Streamable HTTP** and paste the URL printed by the gateway. Replace `<tailscale-ip>` below with the server’s Tailscale IP. For a local-only gateway use `http://127.0.0.1:8188/mcp`. Leave authentication empty unless you enabled it.
 
 ### T3 Code
 
@@ -86,14 +98,14 @@ Ask your agent:
 ### Codex
 
 ```sh
-codex mcp add decisions --url http://<tailscale-ip>:8188/mcp
+codex mcp add decisions --url "http://<tailscale-ip>:8188/mcp"
 ```
 
 ### Claude
 
 For **Claude Code**:
 ```sh
-claude mcp add --transport http decisions http://<tailscale-ip>:8188/mcp
+claude mcp add --transport http decisions "http://<tailscale-ip>:8188/mcp"
 ```
 
 For **Claude Desktop** (or other JSON-configured clients), add `decisions` to `mcpServers`:
@@ -108,7 +120,7 @@ For **Claude Desktop** (or other JSON-configured clients), add `decisions` to `m
 ### Pi
 
 ```sh
-pi mcp add decisions --url http://<tailscale-ip>:8188/mcp
+pi mcp add decisions --url "http://<tailscale-ip>:8188/mcp"
 ```
 
 ### Test it
@@ -121,6 +133,6 @@ Start a new session and ask your agent to call **`status`** on `decisions` (chec
 
 - [Extra setup & troubleshooting (`INSTALL.md`)](INSTALL.md) — building from source, running at login, Tailscale Serve HTTPS, and common fixes.
 - [Tools, REST API & config (`docs/reference.md`)](docs/reference.md) — all 8 MCP tools, custom rubrics, flags, and optional bearer-token / Tailscale user auth.
-- [`pkg/mcp.http`](pkg/mcp.http/README.md) — the Blood Streamable HTTP MCP package used by this repo.
+- [`pkg/mcp.http`](https://github.com/Mentioum/decision-mcp/tree/v0.2.1/pkg/mcp.http) — the Blood Streamable HTTP MCP package used by this repo.
 
 [MIT License](LICENSE) · Clef 2 weights are Apache 2.0.
