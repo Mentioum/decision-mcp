@@ -1,6 +1,6 @@
 # Decision MCP reference
 
-[Setup](../README.md) · [MCP tools](#mcp-tools) · [REST API](#rest-api) · [Rubrics](#rubrics) · [Configuration](#configuration) · [Optional access controls](#optional-access-controls)
+[Overview](../README.md) · [Setup guide](../INSTALL.md) · [MCP tools](#mcp-tools) · [REST API](#rest-api) · [Rubrics](#rubrics) · [Configuration](#configuration) · [Optional access controls](#optional-access-controls)
 
 ## MCP tools
 
