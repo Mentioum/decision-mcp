@@ -1,0 +1,10 @@
+{
+  "name": "support",
+  "version": 1,
+  "description": "Flag support tickets for billing or incident review",
+  "threshold": 0.65,
+  "questions": {
+    "billing": {"type": "noul", "instructions": "Is the sender asking about charges or refunds?"},
+    "outage": {"type": "noul", "instructions": "Is a service currently unavailable?"}
+  }
+}

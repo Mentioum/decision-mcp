@@ -1,0 +1,19 @@
+[Unit]
+Description=Local decisions over MCP and REST
+After=network.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/share/decision-mcp/venv/bin/decision-mcp
+Environment=DECISION_TOKEN_FILE=%h/.config/decision-mcp/token
+Environment=DECISION_RUBRICS=%h/.config/decision-mcp/rubrics
+EnvironmentFile=-%h/.config/decision-mcp/service.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

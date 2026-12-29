@@ -1,0 +1,36 @@
+# Local configuration, model files, private rubrics, inputs and results
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.crt
+*.log
+*.gguf
+*.safetensors
+*.jsonl
+*.csv
+*.json
+!examples/support-v1.json
+token
+private/
+rubrics/
+data/
+.local/
+settings/
+*.sqlite*
+*.db
+
+# Python tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage*
+htmlcov/
+build/
+dist/
+*.egg-info/
+.DS_Store
