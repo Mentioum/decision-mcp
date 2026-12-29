@@ -25,7 +25,7 @@ def free_port():
 def binary():
     if path := os.environ.get("TEST_GATEWAY"):
         return Path(path).resolve(strict=True)
-    out = ROOT / "build" / "decision-mcp"
+    out = ROOT / "build" / ("decision-mcp.exe" if os.name == "nt" else "decision-mcp")
     out.parent.mkdir(exist_ok=True)
     subprocess.run(
         ["blood", "build", "--frozen", "--dev", "decision.main", "-o", str(out)],
@@ -99,7 +99,7 @@ def environment(backend, port, **options):
         "DECISION_PORT": str(port),
         "DECISION_BACKEND_PORT": str(backend.server_port),
         "DECISION_MODELS": "local,alternate",
-        "DECISION_RUBRICS": str(ROOT / "examples"),
+        "DECISION_RUBRICS": os.environ.get("TEST_RUBRICS", str(ROOT / "examples")),
         **{f"DECISION_{k}": str(v) for k, v in options.items()},
     }
 
@@ -120,9 +120,11 @@ def start(binary, backend):
             )
 
             def stop():
+                assert process.poll() is None, "Gateway exited before shutdown"
                 process.terminate()
                 stdout, stderr = process.communicate(timeout=8)
-                assert process.returncode == 0, (stdout, stderr)
+                # Popen.terminate uses TerminateProcess(..., 1) on Windows.
+                assert process.returncode == (1 if os.name == "nt" else 0), (stdout, stderr)
                 assert b"private input" not in stdout + stderr
 
             stack.callback(stop)

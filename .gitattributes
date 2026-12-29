@@ -1,2 +1,7 @@
 *.blood text eol=lf
 package.lock text eol=lf
+
+*.sh text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.service text eol=lf

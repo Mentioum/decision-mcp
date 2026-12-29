@@ -4,6 +4,7 @@ import asyncio
 import json
 import secrets
 import subprocess
+import tomllib
 
 import httpx2 as httpx
 from conftest import ROOT, answers, environment, free_port
@@ -29,6 +30,12 @@ QUESTIONS = {
     "billing": {"type": "noul", "instructions": "Refund?"},
 }
 DIRECT = {"state": {"ticket": "refund"}, "questions": QUESTIONS}
+
+
+def test_version(binary):
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    assert subprocess.check_output([binary, "--version"], text=True).strip() == version
+    assert f'version: "{version}"' in (ROOT / "gateway/package.blood").read_text()
 
 
 async def test_url_only_discovery(url, backend):

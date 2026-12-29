@@ -1,0 +1,145 @@
+name: Release builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['release/**']
+    tags: ['v*']
+
+# Builds are read-only. A maintainer publishes the verified release bundle.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+          - platform: macos-arm64
+            runner: macos-15
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+          - platform: windows-x86_64
+            runner: windows-2025
+            sha256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      BLOOD_VERSION: 0.0.26
+      BLOOD_JOBS: 3
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.13"
+          enable-cache: false
+
+      - name: Configure the Windows SDK and x64 linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $where = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $where -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          foreach ($key in "INCLUDE","LIB","LIBPATH","WindowsSdkDir","WindowsSDKVersion","VCToolsInstallDir") {
+            "$key=$([Environment]::GetEnvironmentVariable($key))" >> $env:GITHUB_ENV
+          }
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Verify and unpack Blood
+        env:
+          EXPECTED: ${{ matrix.sha256 }}
+        run: |
+          ext=tar.gz
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=zip; fi
+          file="blood-$BLOOD_VERSION-$PLATFORM.$ext"
+          curl -fsSLO --retry 3 "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            echo "$EXPECTED  $file" | shasum -a 256 -c -
+          else
+            echo "$EXPECTED  $file" | sha256sum -c -
+          fi
+          mkdir -p build/blood
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            7z x -y -obuild/blood "$file" >/dev/null
+            cygpath -w "$PWD/build/blood/bin" >> "$GITHUB_PATH"
+          else
+            tar -xzf "$file" -C build/blood
+            echo "$PWD/build/blood" >> "$GITHUB_PATH"
+          fi
+
+      - name: Check, test and package the native executable
+        run: |
+          blood --version
+          clang --version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood check --frozen
+          blood test --frozen
+          blood lint
+          BLOOD_TOOLCHAIN_DIR="$PWD/build/blood" scripts/package.sh
+
+      - name: Test the extracted release with both MCP clients and REST
+        run: |
+          root="decision-mcp-$PLATFORM"
+          mkdir -p build/extracted
+          exe=decision-mcp
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            7z x -y -obuild/extracted "dist/$root.zip"
+            exe=decision-mcp.exe
+          else
+            tar -xzf "dist/$root.tar.gz" -C build/extracted
+          fi
+          export TEST_GATEWAY="build/extracted/$root/$exe"
+          export TEST_RUBRICS="build/extracted/$root/examples"
+          version=$("$TEST_GATEWAY" --version | tr -d '\r')
+          echo "Decision MCP $version"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then test "v$version" = "$GITHUB_REF_NAME"; fi
+          uv run --locked pytest -q
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.platform }}
+          path: dist/decision-mcp-*
+          if-no-files-found: error
+          compression-level: 0
+
+  bundle:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: dist
+      - name: Verify all four downloads
+        working-directory: dist
+        run: |
+          sha256sum decision-mcp-{linux-x86_64,linux-arm64,macos-arm64}.tar.gz \
+            decision-mcp-windows-x86_64.zip > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: decision-mcp-release
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
