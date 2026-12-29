@@ -1,27 +1,21 @@
+# Optional black-box tests with the official MCP SDK. The gateway builds with Blood alone.
 [project]
-name = "decision-mcp"
-version = "0.1.0"
-description = "A private MCP and REST interface for local System One decision models"
-readme = "README.md"
-license = "MIT"
+name = "decision-mcp-tests"
+version = "0.2.0"
 requires-python = ">=3.11"
-dependencies = [
-    "starlette>=1.0,<2",
-    "httpx2>=2.18,<3",
-    "mcp>=2.4,<3",
-    "pydantic>=2.12,<3",
-    "uvicorn>=0.38,<1",
-]
-
-[project.scripts]
-decision-mcp = "decision_mcp.app:main"
+dependencies = []
 
 [dependency-groups]
-dev = ["pytest>=9,<10", "pytest-asyncio>=1.2,<2", "ruff>=0.14,<1"]
+dev = [
+    "httpx2>=2.18,<3",
+    "mcp>=2.4,<3",
+    "pytest>=9,<10",
+    "pytest-asyncio>=1.2,<2",
+    "ruff>=0.14,<1",
+]
 
-[build-system]
-requires = ["uv_build>=0.9,<0.15"]
-build-backend = "uv_build"
+[tool.uv]
+package = false
 
 [tool.ruff]
 line-length = 100

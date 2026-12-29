@@ -1,0 +1,161 @@
+namespace decision
+
+@derive(std.Json, Copy)
+struct Usage { input_tokens: u64 }
+
+/// Only these fields can cross the boundary from the local model to a client.
+/// Answer validation below also drops fields unrelated to the question type.
+@derive(std.Json)
+struct Answer {
+    @std.Json(rename: "type")
+    kind: str
+    @std.Json(omit_empty)
+    noul: Option<f64> = .None
+    @std.Json(omit_empty)
+    choice: Option<str> = .None
+    @std.Json(omit_empty)
+    score: Option<f64> = .None
+    @std.Json(omit_empty)
+    confidence: Option<f64> = .None
+    @std.Json(omit_empty)
+    probabilities: Option<Map<str, f64>> = .None
+    @std.Json(omit_empty)
+    legend: Option<Map<str, str>> = .None
+}
+
+@derive(std.Json)
+priv struct BackendReply { answers: Map<str, Answer>, usage: Usage }
+
+@derive(std.Json)
+struct Verdict {
+    model: str
+    rubric: Option<str>
+    answers: Map<str, Answer>
+    threshold: f64
+    selected: Vec<str>
+    usage: Usage
+}
+
+@derive(std.Json)
+struct Batch { results: Vec<Verdict> }
+
+priv fn bad_reply() -> Failure { Failure { status: 502, message: "Invalid local model response" } }
+priv fn timeout() -> Failure { Failure { status: 504, message: "Local inference timed out" } }
+
+priv fn validated(q: Question, move raw: Answer) -> Answer fails { Failure } {
+    if raw.kind != q.kind { fail bad_reply() }
+    if q.kind == "noul" {
+        let p = raw.noul ?? fail bad_reply()
+        if !probability(p) { fail bad_reply() }
+        return Answer { kind: "noul", noul: .Some(p) }
+    }
+    let .Some(criteria) = q.criteria else { fail bad_reply() }
+    let confidence = raw.confidence ?? fail bad_reply()
+    let probs = raw.probabilities ?? fail bad_reply()
+    if !probability(confidence) || probs.len() != criteria.len() { fail bad_reply() }
+    let sum = 0.0
+    for key in probs.keys_view() {
+        let p = probs.get(key) ?? fail bad_reply()
+        if !probability(p) { fail bad_reply() }
+        sum += p
+    }
+    if (sum - 1.0).abs() > 0.001 { fail bad_reply() }
+
+    let answer = Answer { kind: q.kind.clone(), confidence: .Some(confidence) }
+    if q.kind == "choice" {
+        for key in probs.keys_view() {
+            if criteria.get_view(key).is_none() { fail bad_reply() }
+        }
+        let choice = raw.choice ?? fail bad_reply()
+        if !probs.contains(choice) { fail bad_reply() }
+        answer.choice = .Some(choice)
+    } else {
+        let score = raw.score ?? fail bad_reply()
+        if score < 0.0 || score > (criteria.len() - 1).to_f64() { fail bad_reply() }
+        let legend = Map.new<str, str>()
+        for i in 0..criteria.len() {
+            let key = "$i"
+            if !probs.contains(key) { fail bad_reply() }
+            let .Some(.Str(label)) = criteria.at_view(i) else { fail bad_reply() }
+            legend.insert(move key, label.clone())
+        }
+        answer.score = .Some(score)
+        answer.legend = .Some(legend)
+    }
+    answer.probabilities = .Some(probs)
+    answer
+}
+
+priv fn verdict(request: Prepared, data: [u8]) -> Verdict fails { Failure } {
+    let raw = std.json.decode_bytes<BackendReply>(data) ?? fail bad_reply()
+    let questions = request.payload.questions
+    if raw.answers.len() != questions.len() { fail bad_reply() }
+    let selected = Vec.new<str>()
+    let answers = Map.new<str, Answer>()
+    for key in questions.keys_view() {
+        let .Some(q) = questions.get_view(key) else { fail bad_reply() }
+        let answer = validated(q, raw.answers.remove(key) ?? fail bad_reply())?
+        if answer.noul is .Some(p) && p >= request.threshold { selected.push(key.clone()) }
+        answers.insert(key.clone(), move answer)
+    }
+    Verdict {
+        model: request.payload.model.clone(), rubric: request.rubric.clone(), answers,
+        threshold: request.threshold, selected, usage: raw.usage
+    }
+}
+
+priv const CAPACITY: u64 = 4
+
+struct Engine {
+    models: Models
+    url: str
+    timeout_ms: u64
+    capacity: std.sync.Semaphore = std.sync.Semaphore.new(CAPACITY)
+    slot: std.sync.Semaphore = std.sync.Semaphore.new(1)
+}
+
+fn Engine.pending(e: Engine) -> u64 { CAPACITY - e.capacity.available_permits() }
+
+/// One budget covers waiting for the single inference slot and the upstream
+/// exchange. ClientFetch does one hop on a fresh connection per decision.
+priv fn infer(e: Engine, request: Prepared) -> Verdict needs { http.Client, std.sys.Clock } fails { Failure } {
+    if !e.capacity.try_acquire_one() { fail Failure { status: 503, message: "Local queue is full" } }
+    defer e.capacity.release(1)
+    let start = std.sys.Clock.now()
+    if !e.slot.acquire_timeout(1, std.time.millis(e.timeout_ms.to_i64())) { fail timeout() }
+    defer e.slot.release(1)
+    let post = http.ClientRequest.post(e.url).with_json(request.payload)
+    let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+    if elapsed >= e.timeout_ms { fail timeout() }
+    let left = e.timeout_ms - elapsed
+    let req = post.with_timeout(http.ClientTimeout {
+        connect_ms: left, headers_ms: left, idle_ms: left, total_ms: left
+    })
+    let reply = try {
+        http.Client.execute(req)?
+    } catch {
+        http.ClientError.Request { kind: .Timeout(_), .. } => fail timeout()
+        _ => fail Failure { status: 502, message: "Local inference unavailable" }
+    }
+    match reply.status {
+        200 => verdict(request, reply.bytes())?
+        400 | 413 | 422 => fail Failure {
+            status: 422, message: "Model rejected the input. Check the schema and token limit."
+        }
+        _ => fail Failure { status: 502, message: "Local inference failed" }
+    }
+}
+
+fn Engine.decide(e: Engine, move d: Decision) -> Verdict needs { http.Client, std.sys.Clock } fails { Failure } {
+    infer(e, e.models.prepare(move d)?)?
+}
+
+fn Engine.batch(e: Engine, move items: Vec<Decision>) -> Batch needs { http.Client, std.sys.Clock } fails { Failure } {
+    if items.is_empty() || items.len() > 16 { fail invalid() }
+    // Resolve the whole batch before issuing any model calls.
+    let requests = Vec.new<Prepared>()
+    for d in move items { requests.push(e.models.prepare(move d)?) }
+    let results = Vec.new<Verdict>()
+    for request in requests { results.push(infer(e, request)?) }
+    Batch { results }
+}

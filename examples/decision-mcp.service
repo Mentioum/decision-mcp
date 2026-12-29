@@ -4,11 +4,9 @@ After=network.target
 
 [Service]
 Type=exec
-ExecStart=%h/.local/share/decision-mcp/venv/bin/decision-mcp
-Environment=DECISION_TOKEN_FILE=%h/.config/decision-mcp/token
+ExecStart=%h/.local/bin/decision-mcp
 Environment=DECISION_RUBRICS=%h/.config/decision-mcp/rubrics
 EnvironmentFile=-%h/.config/decision-mcp/service.env
-Environment=PYTHONDONTWRITEBYTECODE=1
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true

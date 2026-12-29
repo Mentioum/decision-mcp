@@ -1,0 +1,91 @@
+namespace decision
+
+priv const LIMIT: u64 = 1_048_576
+priv const MCP: u32 = 1
+priv const DECIDE: u32 = 2
+priv const BATCH: u32 = 3
+priv const HEALTH: u32 = 4
+priv const MODELS: u32 = 5
+priv const RUBRICS: u32 = 6
+
+@derive(std.Json)
+priv struct ErrorBody { error: str }
+
+priv fn rejected(status: u16) -> http.ExchangeHeadVerdict {
+    let response = http.Response.json(status, ErrorBody { error: "Request rejected" })
+    if status == 401 { return .Reply(response.with_header("WWW-Authenticate", "Bearer")) }
+    .Reply(response)
+}
+
+/// Keep access checks on the reactor, before buffering a request or acquiring
+/// a worker. A private URL alone is sufficient unless the operator opts in.
+priv fn guard(access: Access, req: http.Request) -> http.ExchangeHeadVerdict {
+    let host = req.header("Host") ?? return rejected(403)
+    if !access.hosts.contains(std.text.ascii_lower_str(host)) || mcp.http.has_header(req, "Origin") {
+        return rejected(403)
+    }
+    if access.login is .Some(login) {
+        if mcp.http.repeated_header(req, "Tailscale-User-Login")
+            || req.header("Tailscale-User-Login") != .Some(login.clone()) { return rejected(403) }
+    }
+    if access.token is .Some(expected) {
+        let token = req.bearer() ?? return rejected(401)
+        if mcp.http.repeated_header(req, "Authorization") || !std.crypto.ct_eq(token, expected) {
+            return rejected(401)
+        }
+    }
+    if req.method() == .Post && !mcp.http.json_content(req) { return rejected(415) }
+    .Proceed
+}
+
+priv layer Routes(access: Access, engine: Engine): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/mcp", MCP, .Worker {})?
+        b.add_with_plan(.Post, "/v1/decisions", DECIDE, .Worker {})?
+        b.add_with_plan(.Post, "/v1/decisions/batch", BATCH, .Worker {})?
+        b.add_with_plan(.Get, "/health", HEALTH, .Discard)?
+        b.add_with_plan(.Get, "/v1/models", MODELS, .Discard)?
+        b.add_with_plan(.Get, "/v1/rubrics", RUBRICS, .Discard)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        guard(access, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(response) { return .Reply(response) }
+        match meta.route_id {
+            HEALTH => .Reply(http.Response.json(200, Health { pending: engine.pending() }))
+            MODELS => .Reply(http.Response.json(200, ModelList { models: engine.models.ids.clone() }))
+            RUBRICS => .Reply(http.Response.json(200, RubricList { rubrics: catalogue(engine.models.rubrics) }))
+            _ => .Reply(http.Response.status(503))
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head = head.with_header("Cache-Control", "no-store") ?? http.ResponseHead.new(500)
+    }
+}
+
+priv fn rest(e: Engine, route: u32, body: [u8]) -> http.Response
+    needs { http.Client, std.sys.Clock } fails { Failure }
+{
+    if route == BATCH {
+        let batch = std.json.decode_bytes<Vec<Decision>>(body) ?? fail invalid()
+        return http.Response.json(200, e.batch(move batch)?)
+    }
+    let decision = std.json.decode_bytes<Decision>(body) ?? fail invalid()
+    http.Response.json(200, e.decide(move decision)?)
+}
+
+priv layer Worker(engine: Engine, server: mcp.http.Server): http.WorkerHandler
+    needs { http.Client, std.sys.Clock }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == MCP { return .Reply(mcp_request(server, engine, req)) }
+        match try rest(engine, meta.route_id, req.body_bytes()) {
+            .Ok(response) => .Reply(response)
+            .Err(err) => .Reply(http.Response.json(err.status, ErrorBody { error: err.message.clone() }))
+        }
+    }
+}

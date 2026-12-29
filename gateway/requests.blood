@@ -1,0 +1,154 @@
+/// The same validation and rubric lookup apply to MCP and REST requests.
+namespace decision
+
+@derive(Show)
+struct Failure { status: u16, message: str }
+
+priv fn invalid() -> Failure {
+    Failure { status: 422, message: "Invalid decision request" }
+}
+
+priv fn valid_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 96 || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        if !std.text.is_ascii_alnum(c) && !(c is '_' | '-' | '.') { return false }
+    }
+    true
+}
+
+priv fn valid_text(text: str) -> bool {
+    !text.is_empty() && std.text.char_count(text) <= 16_000
+}
+
+priv fn probability(n: f64) -> bool { n >= 0.0 && n <= 1.0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Question {
+    @std.Json(rename: "type")
+    kind: str
+    instructions: std.json.Value
+    @std.Json(omit_empty)
+    criteria: Option<std.json.Value> = .None
+}
+
+priv fn valid_question(q: Question) -> bool {
+    if !q.instructions.is_object() && !(q.instructions is .Str(text) && valid_text(text)) { return false }
+    let .Some(criteria) = q.criteria else { return q.kind == "noul" }
+    match criteria {
+        .Object { keys, values } => {
+            if keys.len() < 2 || keys.len() > 128 { return false }
+            if q.kind == "noul" {
+                if keys.len() != 2 || criteria.get_view("true").is_none() || criteria.get_view("false").is_none() {
+                    return false
+                }
+            } else if q.kind != "choice" { return false }
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                let key = keys.get(i)
+                if !valid_name(key) || !seen.insert(key.clone()) { return false }
+                if !(values.get(i) is .Str(label) && valid_text(label)) { return false }
+            }
+            true
+        }
+        .List(items) => {
+            if q.kind != "score" || items.len() < 2 || items.len() > 10 { return false }
+            for i in 0..items.len() {
+                if !(items.get(i) is .Str(label) && valid_text(label)) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn validate_questions(questions: Map<str, Question>) fails { Failure } {
+    if questions.is_empty() || questions.len() > 128 { fail invalid() }
+    for name in questions.keys_view() {
+        let .Some(q) = questions.get_view(name) else { fail invalid() }
+        if !valid_name(name) || !valid_question(q) { fail invalid() }
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Rubric {
+    name: str
+    version: u64
+    description: str
+    questions: Map<str, Question>
+    threshold: f64 = 0.5
+}
+
+@derive(std.Json)
+struct Summary { id: str, description: str, questions: u64, threshold: f64 }
+
+priv fn catalogue(rubrics: Map<str, Rubric>) -> Vec<Summary> {
+    let summaries = Vec.new<Summary>()
+    rubrics.for_each { id, r =>
+        summaries.push(Summary {
+            id: id.clone(), description: r.description.clone(),
+            questions: r.questions.len(), threshold: r.threshold
+        })
+    }
+    summaries
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Decision {
+    state: std.json.Value
+    questions: Option<Map<str, Question>> = .None
+    rubric: Option<str> = .None
+    threshold: Option<f64> = .None
+    model: Option<str> = .None
+}
+
+/// Exactly the fields accepted by the loopback System One endpoint.
+@derive(std.Json)
+struct Payload {
+    model: str
+    state: std.json.Value
+    questions: Map<str, Question>
+}
+
+struct Prepared {
+    payload: Payload
+    rubric: Option<str>
+    threshold: f64
+}
+
+struct Models { ids: Vec<str>, rubrics: Map<str, Rubric> }
+
+fn Models.prepare(models: Models, move d: Decision) -> Prepared fails { Failure } {
+    let Decision { state, questions, rubric, threshold, model } = move d
+    match state {
+        .Str(text) if valid_text(text) => ()
+        .List(_) | .Object { .. } if state.len() > 0 => ()
+        _ => fail invalid()
+    }
+    let selected = model ?? models.ids.get(0) ?? fail invalid()
+    if !models.ids.contains(selected) { fail Failure { status: 422, message: "Unknown model" } }
+    if threshold is .Some(t) && !probability(t) { fail invalid() }
+    let default_threshold = 0.5
+    let qs = match move questions {
+        .Some(qs) if rubric.is_none() => {
+            validate_questions(qs)?
+            qs
+        }
+        .None => {
+            let .Some(id) = rubric else { fail invalid() }
+            let .Some(r) = models.rubrics.get_view(id) else {
+                fail Failure { status: 422, message: "Unknown rubric version" }
+            }
+            default_threshold = r.threshold
+            r.questions.clone()
+        }
+        _ => fail invalid()
+    }
+    Prepared {
+        payload: Payload { model: selected, state, questions: qs },
+        rubric, threshold: threshold ?? default_threshold
+    }
+}

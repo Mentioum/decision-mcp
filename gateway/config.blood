@@ -1,0 +1,125 @@
+namespace decision
+
+@derive(Show)
+priv struct StartupError { message: str }
+
+priv fn problem(move message: str) -> StartupError { StartupError { message } }
+
+priv struct Access {
+    hosts: Vec<str>
+    token: Option<str>
+    login: Option<str>
+}
+
+priv struct Config {
+    addr: u32
+    port: u16
+    access: Access
+    engine: Engine
+}
+
+@derive(cli.Command)
+@cli.Command(about: "Serve local decision tools over MCP and REST on a trusted private network.")
+priv struct Cli {
+    @cli.Command(env: "DECISION_BIND", default: "127.0.0.1", value_name: "IP", help: "Loopback, LAN or tailnet IPv4 address")
+    bind: str
+    @cli.Command(env: "DECISION_PORT", default: "8188", value_name: "PORT", help: "MCP and REST listener")
+    port: u16
+    @cli.Command(env: "DECISION_BACKEND_PORT", default: "8080", value_name: "PORT", help: "Local System One server")
+    backend_port: u16
+    @cli.Command(env: "DECISION_MODELS", default: "clef-2", value_name: "IDS", help: "Comma-separated model IDs, default first")
+    models: str
+    @cli.Command(env: "DECISION_RUBRICS", value_name: "DIR", help: "Load versioned JSON rubrics from this directory")
+    rubrics: Option<str>
+    @cli.Command(env: "DECISION_TIMEOUT_MS", default: "300000", value_name: "MS", help: "Per-decision budget including queue time")
+    timeout_ms: u64
+    @cli.Command(env: "DECISION_PUBLIC_HOST", value_name: "HOST", help: "Additional Host header accepted from a DNS alias or private proxy")
+    public_host: Option<str>
+    @cli.Command(env: "DECISION_TOKEN_FILE", value_name: "FILE", help: "Optionally require a bearer token read from this file")
+    token_file: Option<str>
+    @cli.Command(env: "DECISION_TAILSCALE_USER", value_name: "LOGIN", help: "Optionally check a Tailscale Serve identity on loopback")
+    tailscale_user: Option<str>
+}
+
+/// Default to this machine. Sharing requires a specific private interface, so a
+/// machine with multiple interfaces never accidentally listens on all of them.
+priv fn private_ip(host: str) -> u32 fails { StartupError } {
+    let ip = std.sys.Ipv4Addr.parse(host) ?? fail problem("DECISION_BIND needs a private IPv4 address")
+    let b = ip.octets()
+    if b[0] == 127 || b[0] == 10 || (b[0] == 192 && b[1] == 168)
+        || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
+        || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) {
+        return ip.bits()
+    }
+    fail problem("Use a loopback, LAN or tailnet IPv4 address for DECISION_BIND")
+}
+
+priv fn load_token(file: Option<str>) -> Option<str> needs { std.sys.Fs } fails { StartupError } {
+    let .Some(path) = file else { return .None }
+    let text = std.sys.Fs.read_text(path) ?? fail problem("Cannot read DECISION_TOKEN_FILE")
+    let token = text.trim()
+    if token.is_empty() { fail problem("DECISION_TOKEN_FILE is empty") }
+    for i in 0..token.len() {
+        if token.byte(i) < 33 || token.byte(i) > 126 { fail problem("Invalid bearer token") }
+    }
+    .Some(token)
+}
+
+priv fn load_rubrics(directory: str) -> Map<str, Rubric> needs { std.sys.Fs } fails { StartupError } {
+    let files = std.sys.Fs.list(directory) ?? fail problem("Cannot list DECISION_RUBRICS")
+    let names = Vec.new<str>()
+    for entry in files {
+        if entry.name.ends_with(".json") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    let rubrics = Map.new<str, Rubric>()
+    for name in names {
+        let bytes = std.sys.Fs.read(std.path.join(directory, name)) ?? fail problem("Cannot read rubric")
+        let r = std.json.decode_bytes<Rubric>(bytes) ?? fail problem("Invalid rubric JSON")
+        if !valid_name(r.name) || r.version == 0 || !valid_text(r.description) || !probability(r.threshold) {
+            fail problem("Invalid rubric metadata")
+        }
+        validate_questions(r.questions) ?? fail problem("Invalid rubric questions")
+        let id = "${r.name}@${r.version}"
+        if rubrics.contains(id) { fail problem("Duplicate rubric version") }
+        rubrics.insert(move id, move r)
+    }
+    rubrics
+}
+
+priv fn configure(args: Cli) -> Config needs { std.sys.Fs } fails { StartupError } {
+    let host = args.bind
+    let addr = private_ip(host)?
+    let port = args.port
+    let backend = args.backend_port
+    if port == 0 || backend == 0 || port == backend {
+        fail problem("Choose distinct, nonzero listener and backend ports")
+    }
+    let hosts: Vec<str> = ["$host:$port"]
+    if addr == http.LOOPBACK { hosts.push("localhost:$port") }
+    if port == 80 { hosts.push(host.clone()) }
+    if args.public_host is .Some(extra) && !extra.is_empty() {
+        hosts.push(std.text.ascii_lower_str(extra))
+    }
+    if args.tailscale_user is .Some(login) && (addr != http.LOOPBACK || login.is_empty()) {
+        fail problem("Use a nonempty Tailscale login only behind a loopback proxy")
+    }
+    let ids = args.models.split(",")
+    if ids.is_empty() { fail problem("No models configured") }
+    for id in ids {
+        if !valid_name(id) { fail problem("Invalid DECISION_MODELS entry") }
+    }
+    let rubrics = match args.rubrics {
+        .Some(dir) => load_rubrics(dir)?
+        .None => Map.new<str, Rubric>()
+    }
+    let timeout_ms = args.timeout_ms
+    if timeout_ms == 0 || timeout_ms > 86_400_000 { fail problem("Use a timeout from 1 ms to 24 hours") }
+    Config {
+        addr, port, access: Access { hosts, token: load_token(args.token_file)?, login: args.tailscale_user.clone() },
+        engine: Engine {
+            models: Models { ids, rubrics }, timeout_ms,
+            url: "http://127.0.0.1:$backend/v1/systemone"
+        }
+    }
+}

@@ -1,0 +1,204 @@
+namespace mcp.http
+
+@derive(std.Json)
+priv struct Envelope {
+    @std.Json(rename: "io.modelcontextprotocol/protocolVersion")
+    version: Option<str> = .None
+    @std.Json(rename: "io.modelcontextprotocol/clientCapabilities")
+    capabilities: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct Params {
+    @std.Json(rename: "_meta")
+    meta: Option<Envelope> = .None
+    @std.Json(rename: "protocolVersion")
+    version: Option<str> = .None
+    name: Option<str> = .None
+    @std.Json(raw)
+    arguments: str = "{}"
+    cursor: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Discovery {
+    @std.Json(raw)
+    capabilities: str = r#"{"tools":{}}"#
+    @std.Json(omit_empty)
+    protocol_version: Option<str> = .None
+    @std.Json(omit_empty)
+    server_info: Option<Info> = .None
+    @std.Json(omit_empty)
+    supported_versions: Vec<str> = []
+    @std.Json(omit_empty)
+    result_type: Option<str> = .None
+    @std.Json(omit_empty)
+    cache_scope: Option<str> = .None
+    @std.Json(omit_empty)
+    ttl_ms: Option<u64> = .None
+    @std.Json(rename: "_meta", omit_empty)
+    meta: Option<Meta> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Listing {
+    tools: Vec<Tool>
+    @std.Json(omit_empty)
+    result_type: Option<str> = .None
+    @std.Json(omit_empty)
+    cache_scope: Option<str> = .None
+    @std.Json(omit_empty)
+    ttl_ms: Option<u64> = .None
+    @std.Json(rename: "_meta", omit_empty)
+    meta: Option<Meta> = .None
+}
+
+priv fn legacy(version: str) -> bool {
+    version is "2025-03-26" | "2025-06-18" | "2025-11-25"
+}
+
+priv fn unsupported(id: jsonrpc.Id, version: str) -> Incoming {
+    let data = std.json.object()
+    data.push("requested", .Str(version.clone()))
+    let versions = std.buf.new<std.json.Value>()
+    versions.push(.Str(PROTOCOL.clone()))
+    data.push("supported", .List(versions))
+    let err = jsonrpc.RpcError.with_data(-32022, "Unsupported protocol version", data.finish())
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, err, mut out)
+    .Reply(wire(400, move out))
+}
+
+/// Test for presence even when a value cannot be decoded as UTF-8.
+pub fn has_header(req: http.Request, name: str) -> bool {
+    (try http.header(req.rx.view_of(), req.head, name)).is_ok()
+}
+
+/// A routing or credential header must be unambiguous.
+pub fn repeated_header(req: http.Request, name: str) -> bool {
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let first = http.header_in(rx, lines, name) ?? return false
+    let start = first.off + first.len
+    let rest = std.bytes.Span { off: start, len: lines.off + lines.len - start }
+    (try http.header_in(rx, rest, name)).is_ok()
+}
+
+pub fn json_content(req: http.Request) -> bool {
+    let media = req.header("Content-Type") ?? return false
+    let end = media.find(";") ?? media.len()
+    media[0..end].trim().eq_ignore_ascii_case("application/json") && !repeated_header(req, "Content-Type")
+}
+
+priv fn accepts_json(req: http.Request) -> bool {
+    let accept = req.header("Accept") ?? return !has_header(req, "Accept")
+    // The most specific matching range wins, including an explicit q=0.
+    let best: u8 = 0
+    let allowed = false
+    for item in accept.split(",") {
+        let parts = item.split(";")
+        if parts.is_empty() { continue }
+        let rank = match std.text.ascii_lower_str(parts[0].trim()) {
+            "application/json" => 3
+            "application/*" => 2
+            "*/*" => 1
+            _ => continue
+        }
+        if rank <= best { continue }
+        best = rank
+        allowed = true
+        for i in 1..parts.len() {
+            let param = std.text.ascii_lower_str(parts[i].trim())
+            if param.starts_with("q=") {
+                let q = std.num.parse_f64(param[2..]) ?? 0.0
+                allowed = q > 0.0 && q <= 1.0
+            }
+        }
+    }
+    allowed
+}
+
+/// Pass a buffered request on the mounted path. The host should also impose a
+/// body limit on its HTTP parser and validate Host for its chosen listener.
+pub fn Server.receive(server: Server, req: http.Request) -> Incoming {
+    if has_header(req, "Origin") { return .Reply(http.Response.status(403)) }
+    if req.method() != .Post { return .Reply(http.Response.wrong_method("POST")) }
+    if !json_content(req) { return .Reply(http.Response.status(415)) }
+    if !accepts_json(req) { return .Reply(http.Response.status(406)) }
+
+    let message = try jsonrpc.parse_message_bytes(req.body_bytes())
+    match move message {
+        .Err(err) => {
+            if err.kind is .ParseError { return reject(400, .Null, -32700, "Parse error") }
+            if err.kind is .PayloadTooLarge { return .Reply(http.Response.status(413)) }
+            reject(400, .Null, -32600, "Invalid request")
+        }
+        .Ok(.Request(rpc)) => dispatch(server, req, move rpc)
+        .Ok(.Notification(_)) | .Ok(.Response(_)) => .Reply(http.Response.empty(202))
+    }
+}
+
+priv fn dispatch(server: Server, req: http.Request, move rpc: jsonrpc.Request) -> Incoming {
+    let jsonrpc.Request { id, method, params } = move rpc
+    if id is .Null { return reject(400, id, -32600, "Expected a string or integer id") }
+    let p = std.json.decode<Params>(params ?? "{}") ?? return reject(400, id, -32602, "Invalid params")
+    let version = req.header("MCP-Protocol-Version") ?? ""
+    if version.is_empty() && has_header(req, "MCP-Protocol-Version") {
+        return reject(400, id, -32600, "Invalid MCP protocol version header")
+    }
+    let env = p.meta ?? Envelope {}
+    let modern = method == "server/discover" || env.version.is_some() || version == PROTOCOL
+        || has_header(req, "MCP-Method") || has_header(req, "MCP-Name")
+    if repeated_header(req, "MCP-Protocol-Version") || repeated_header(req, "MCP-Method")
+        || repeated_header(req, "MCP-Name") {
+        return reject(400, id, -32020, "Duplicate MCP routing header")
+    }
+    if modern {
+        if env.version.is_none() || !(env.capabilities is .Some(c) && c.is_object()) {
+            return reject(400, id, -32602, "Missing protocol version or client capabilities")
+        }
+        if version.is_empty() || env.version != .Some(version.clone())
+            || (req.header("MCP-Method") ?? "") != method
+            || (method == "tools/call" && req.header("MCP-Name") != p.name) {
+            return reject(400, id, -32020, "MCP headers do not match the request")
+        }
+        if version != PROTOCOL { return unsupported(id, version) }
+    } else if !version.is_empty() && !legacy(version) {
+        return unsupported(id, version)
+    }
+
+    let meta: Option<Meta> = if modern { .Some(Meta { server: server.info.clone() }) } else { .None }
+    match method {
+        "initialize" if !modern => {
+            let requested = p.version ?? return reject(200, id, -32602, "Missing protocolVersion")
+            let chosen = if legacy(requested) { requested } else { HANDSHAKE }
+            .Reply(result(id, Discovery { protocol_version: .Some(chosen), server_info: .Some(server.info.clone()) }))
+        }
+        "server/discover" => .Reply(result(id, Discovery {
+            supported_versions: [PROTOCOL], result_type: .Some("complete"),
+            cache_scope: .Some("private"), ttl_ms: .Some(0), meta
+        }))
+        "ping" if !modern => .Reply(result(id, std.json.object().finish()))
+        "tools/list" => {
+            if p.cursor.is_some() { return reject(200, id, -32602, "Unexpected cursor") }
+            let list = Listing { tools: server.tools.clone(), meta }
+            if modern {
+                list.result_type = .Some("complete")
+                list.cache_scope = .Some("private")
+                list.ttl_ms = .Some(0)
+            }
+            .Reply(result(id, list))
+        }
+        "tools/call" => {
+            let name = p.name ?? return reject(200, id, -32602, "Missing tool name")
+            if !p.arguments.starts_with("{") { return reject(200, id, -32602, "Expected object arguments") }
+            for tool in server.tools {
+                if tool.name == name { return .Call(ToolCall { id, name, arguments: p.arguments, meta }) }
+            }
+            reject(200, id, -32602, "Unknown tool")
+        }
+        _ => reject(if modern { 404 } else { 200 }, id, -32601, "Method not found")
+    }
+}

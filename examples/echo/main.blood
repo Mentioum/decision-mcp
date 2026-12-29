@@ -1,0 +1,35 @@
+/// A complete standalone tool server. No decision service or model needed.
+namespace echo
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+struct Message { message: str }
+
+layer Echo(move server: mcp.http.Server): http.App {
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.add(.Post, "/mcp", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let host = req.header("Host") ?? ""
+        if !(host is "127.0.0.1:8190" | "localhost:8190") { return http.Response.status(403) }
+        match server.receive(req) {
+            .Reply(response) => response
+            .Call(call) => {
+                let args = call.decode<Message>() ?? return call.error("Supply a message string")
+                call.success(args)
+            }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, mcp.http.BadCatalog } {
+    let server = mcp.http.Server.new("echo", "1.0", [
+        mcp.http.Tool {
+            name: "echo", description: "Return the supplied message.",
+            input_schema: Message.json_schema(), output_schema: .Some(Message.json_schema())
+        }
+    ])?
+    provide { std.sys.Host, Echo(move server) } { http.serve(8190)? }
+}

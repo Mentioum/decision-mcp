@@ -34,3 +34,8 @@ build/
 dist/
 *.egg-info/
 .DS_Store
+
+# Blood compiler store and executables
+.blood/
+/decision-mcp
+/decision

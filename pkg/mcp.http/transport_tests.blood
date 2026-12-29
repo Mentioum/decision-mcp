@@ -1,0 +1,119 @@
+namespace mcp.http
+
+@derive(std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+priv struct Echo { message: str }
+
+priv fn echo_tool() -> Tool {
+    Tool { name: "echo", description: "Repeat a message", input_schema: Echo.json_schema() }
+}
+
+priv layer EchoApp(move server: Server): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/tools", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match server.receive(req) {
+            .Reply(response) => response
+            .Call(call) => {
+                let echo = call.decode<Echo>() ?? return call.error("Expected message")
+                call.success(echo)
+            }
+        }
+    }
+}
+
+priv fn send(move request: http.TestReq) -> http.TestRes fails { BadCatalog } {
+    let server = Server.new("example", "1", [echo_tool()])?
+    provide { EchoApp(move server) } {
+        http.call_req(request)
+    }
+}
+
+priv fn post(body: str) -> http.TestRes fails { BadCatalog } {
+    send(http.TestReq.post("/tools").body_json(body))?
+}
+
+test "catalog checks names and schemas" {
+    assert (try Server.new("demo", "1", [echo_tool(), echo_tool()])).is_err()
+    let invalid = echo_tool()
+    invalid.input_schema = .Null
+    assert (try Server.new("demo", "1", [move invalid])).is_err()
+}
+
+test "handshake tools and string ids need no session state" {
+    let init = post(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo","version":"1"}}}"#)?
+    assert init.status == 200
+    assert init.body_text()?.contains(r#""protocolVersion":"2025-06-18""#)
+    assert !init.has_header("MCP-Session-Id")
+    let notification = post(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?
+    assert notification.status == 202 && notification.body.is_empty()
+    let list = post(r#"{"jsonrpc":"2.0","id":"1","method":"tools/list"}"#)?
+    assert list.body_text()?.contains(r#""name":"echo""#)
+    assert list.body_text()?.contains(r#""id":"1""#)
+    let call = post(r#"{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"echo","arguments":{"message":"Hi!"}}}"#)?
+    assert call.status == 200
+    assert call.body_text()?.contains(r#""structuredContent":{"message":"Hi!"}"#)
+    assert call.body_text()?.contains(r#""isError":false"#)
+    assert !call.body_text()?.contains("resultType")
+    let bad = post(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo"}}"#)?
+    assert bad.status == 200 && bad.body_text()?.contains(r#""isError":true"#)
+    assert !bad.body_text()?.contains("structuredContent")
+}
+
+priv fn modern_request(method: str, body: str) -> http.TestReq {
+    http.TestReq.post("/tools").header("MCP-Protocol-Version", PROTOCOL)
+        .header("MCP-Method", method).body_json(body)
+}
+
+test "modern discovery and calls validate routing headers and return metadata" {
+    let discover = r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    let reply = send(modern_request("server/discover", discover))?
+    assert reply.status == 200
+    assert reply.body_text()?.contains(r#""supportedVersions":["2026-07-28"]"#)
+    assert reply.body_text()?.contains(r#""ttlMs":0"#)
+    assert reply.body_text()?.contains(r#""cacheScope":"private""#)
+    assert send(modern_request("tools/list", discover))?.status == 400
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"echo","arguments":{"message":"hello"}}}"#
+    let call = send(modern_request("tools/call", body).header("Mcp-Name","echo"))?
+    assert call.status == 200
+    assert call.body_text()?.contains(r#""resultType":"complete""#)
+    assert call.body_text()?.contains("io.modelcontextprotocol/serverInfo")
+    assert send(modern_request("tools/call", body).header("Mcp-Name", "other"))?.status == 400
+    assert send(modern_request("tools/call", body))?.status == 400
+}
+
+test "transport errors stay distinct from tool errors" {
+    assert send(http.TestReq.get("/tools"))?.status == 405
+    assert send(http.TestReq.post("/tools").body_text("x"))?.status == 415
+    assert send(http.TestReq.post("/tools").header("Origin","null").body_json("{}"))?.status == 403
+    assert send(http.TestReq.post("/tools").header("Accept","text/plain").body_json("{}"))?.status == 406
+    assert post("{")?.body_text()?.contains("-32700")
+    assert post("[]")?.body_text()?.contains("-32600")
+    assert post(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)?.status == 400
+    assert post(r#"{"jsonrpc":"2.0","id":1,"method":"absent"}"#)?.body_text()?.contains("-32601")
+    assert post(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"other"}}"#)?.body_text()?.contains("-32602")
+    assert post(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#)?.body_text()?.contains(r#""result":{}"#)
+}
+
+test "negotiation distinguishes a future modern client from a handshake offer" {
+    let hello = post(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#)?
+    assert hello.body_text()?.contains(HANDSHAKE)
+    let future = r#"{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    let unknown = send(http.TestReq.post("/tools").header("MCP-Protocol-Version","2099-01-01")
+        .header("MCP-Method", "server/discover").body_json(future))?
+    assert unknown.status == 400 && unknown.body_text()?.contains("-32022")
+    assert unknown.body_text()?.contains(r#""requested":"2099-01-01""#)
+    assert unknown.body_text()?.contains(PROTOCOL)
+}
+
+test "HTTP media types honor an explicit JSON exclusion" {
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+    for accept in ["text/event-stream", "*/*, application/json;q=0", "application/json;q=0, */*"] {
+        assert send(http.TestReq.post("/tools").header("Accept", accept).body_json(ping))?.status == 406
+    }
+    let ok = send(http.TestReq.post("/tools").header("Accept", "application/*;q=0.5")
+        .header("content-type", "Application/JSON; charset=utf-8").body_text(ping))?
+    assert ok.status == 200
+}

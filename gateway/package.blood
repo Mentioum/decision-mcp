@@ -1,0 +1,9 @@
+Package {
+    name: "decision"
+    version: "0.2.0"
+    entry: "decision.main"
+    deps: [
+        Dep { name: "mcp.http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

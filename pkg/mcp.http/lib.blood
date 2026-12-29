@@ -1,0 +1,147 @@
+/// Stateless, tools-only Streamable HTTP. The host owns the listener and chooses
+/// which route to mount. No registry of client sessions or global call state.
+namespace mcp.http
+
+pub const PROTOCOL: str = "2026-07-28"
+pub const HANDSHAKE: str = "2025-11-25"
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+pub struct Annotations {
+    pub read_only_hint: bool
+    pub destructive_hint: bool
+    pub open_world_hint: bool
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub input_schema: std.json.Value
+    @std.Json(omit_empty)
+    pub output_schema: Option<std.json.Value> = .None
+    @std.Json(omit_empty)
+    pub annotations: Option<Annotations> = .None
+}
+
+@derive(std.Json)
+priv struct Info { name: str, version: str }
+
+@derive(std.Json)
+priv struct Meta {
+    @std.Json(rename: "io.modelcontextprotocol/serverInfo")
+    server: Info
+}
+
+@derive(Show)
+pub struct BadCatalog { pub message: str }
+
+pub struct Server {
+    priv info: Info
+    priv tools: Vec<Tool>
+}
+
+priv fn schema_ok(schema: std.json.Value) -> bool {
+    let .Some(kind) = schema.get_view("type") else { return false }
+    kind.as_str() == .Some("object")
+}
+
+/// Validate once at startup. A tool's handler owns validation against its schema.
+pub fn Server.new(move name: str, move version: str, move tools: Vec<Tool>) -> Server fails { BadCatalog } {
+    if name.is_empty() || version.is_empty() {
+        fail BadCatalog { message: "Missing server name or version" }
+    }
+    let seen = Set.new<str>()
+    for tool in tools {
+        if tool.name.is_empty() || tool.name.len() > 128 || !seen.insert(tool.name.clone()) {
+            fail BadCatalog { message: "Empty, long or duplicate tool name" }
+        }
+        for i in 0..tool.name.len() {
+            let c = tool.name.byte(i)
+            if !std.text.is_ascii_alnum(c) && !(c is '-' | '_' | '.') {
+                fail BadCatalog { message: "Invalid character in tool name" }
+            }
+        }
+        if !schema_ok(tool.input_schema) { fail BadCatalog { message: "Expected an object input schema" } }
+        if tool.output_schema is .Some(schema) && !schema_ok(schema) {
+            fail BadCatalog { message: "Expected an object output schema" }
+        }
+    }
+    Server { info: Info { name, version }, tools }
+}
+
+/// Only Call requires application code. All other requests have a complete reply.
+pub enum Incoming { Reply(http.Response), Call(ToolCall) }
+
+pub struct ToolCall {
+    pub name: str
+    pub arguments: str
+    priv id: jsonrpc.Id
+    priv meta: Option<Meta>
+}
+
+pub fn ToolCall.decode<T: std.Json>(call: ToolCall) -> T fails { std.json.Bad } {
+    std.json.decode<T>(call.arguments)?
+}
+
+priv fn wire(status: u16, move out: std.bytes.Bytes) -> http.Response {
+    http.Response.bytes(status, out.into_vec()).with_content_type("application/json")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn result<T: std.Json>(id: jsonrpc.Id, value: T) -> http.Response {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(id, value, mut out)
+    wire(200, move out)
+}
+
+priv fn reject(status: u16, id: jsonrpc.Id, code: i32, message: str) -> Incoming {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(code, message.clone()), mut out)
+    .Reply(wire(status, move out))
+}
+
+@derive(std.Json)
+priv struct Text {
+    @std.Json(rename: "type")
+    kind: str = "text"
+    text: str
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolResult {
+    content: Vec<Text>
+    is_error: bool
+    @std.Json(raw, omit_empty)
+    structured_content: str = ""
+    @std.Json(omit_empty)
+    result_type: Option<str> = .None
+    @std.Json(rename: "_meta", omit_empty)
+    meta: Option<Meta> = .None
+}
+
+priv fn answer(call: ToolCall, move text: str, error: bool, move structured: str) -> http.Response {
+    result(call.id, ToolResult {
+        content: [Text { text }], is_error: error, structured_content: structured,
+        result_type: if call.meta.is_some() { .Some("complete") } else { .None },
+        meta: call.meta.clone()
+    })
+}
+
+/// Return an object both as structuredContent and as a text fallback.
+pub fn ToolCall.success<T: std.Json>(call: ToolCall, value: T) -> http.Response {
+    let json = std.json.encode(value)
+    if !json.starts_with("{") { return call.error("Expected an object result") }
+    answer(call, json.clone(), false, move json)
+}
+
+pub fn ToolCall.text(call: ToolCall, move text: str) -> http.Response {
+    answer(call, move text, false, "")
+}
+
+/// Report an application error without converting it to a transport failure.
+pub fn ToolCall.error(call: ToolCall, move message: str) -> http.Response {
+    answer(call, move message, true, "")
+}

@@ -1,0 +1,64 @@
+namespace decision
+
+const VERSION: str = "0.2.0"
+
+priv fn serve(cfg: Config, tools: mcp.http.Server)
+    needs { std.sys.Host, std.tasks.Tasks, http.Client } fails { StartupError }
+{
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? fail problem("Cannot watch shutdown signals")
+    defer signals.close() ?? ()
+    // Leave workers free for MCP discovery while all four decision slots are in use.
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        workers: std.num.min(8u64, http.WorkerPool.max_workers()),
+        offload: http.OffloadOptions { max_in_flight: 32 }
+    }) ?? fail problem("Cannot start HTTP workers")
+    defer pool.release()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+        addr: cfg.addr, port: cfg.port, max_conns: 128, config: http.Config { max_body: LIMIT }
+    }) ?? fail problem("Cannot bind DECISION_BIND and DECISION_PORT")
+    defer handle.release()
+    std.sys.Stdio.eprintln("Decision MCP $VERSION listening at http://${cfg.access.hosts[0]}/mcp")
+    let ok = provide { http.SseHub.None, Worker(cfg.engine, tools) } {
+        scope {
+            let workers = fork { pool.run() }
+            let success = provide {
+                http.WorkerLane.FromPool(pool), Routes(cfg.access, cfg.engine),
+                http.Ticker.None, http.PipeLane.None
+            } {
+                try {
+                    server.run_on_signals(signals)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    conflict => { std.sys.Stdio.eprintln("Route error: $conflict"); false }
+                }
+            }
+            pool.close()
+            workers.join_ok()
+            success
+        }
+    }
+    if !ok { fail problem("HTTP server stopped unexpectedly") }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let args = try {
+            cli.try_parse_env_as<Cli>("decision-mcp", VERSION)?
+        } catch { usage => return cli.report(move usage) }
+        try {
+            let cfg = configure(args)?
+            let tools = tool_server() ?? fail problem("Invalid MCP tool definitions")
+            serve(cfg, tools)?
+            0
+        } catch {
+            StartupError { message } => {
+                std.sys.Stdio.eprintln("decision-mcp: $message")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,105 @@
+namespace decision
+
+priv fn fixture_models() -> Models fails { std.json.Bad } {
+    let rubric = std.json.decode<Rubric>(r#"{
+        "name":"support", "version":1, "description":"Sample", "threshold":0.7,
+        "questions":{"billing":{"type":"noul","instructions":"About a charge?"}}
+    }"#)?
+    let rubrics = Map.new<str, Rubric>()
+    rubrics.insert("support@1", move rubric)
+    Models { ids: ["local", "other"], rubrics }
+}
+
+priv fn fixture_request() -> Decision {
+    Decision { state: .Str("Charged twice"), rubric: .Some("support@1") }
+}
+
+test "rubric defaults and explicit zero thresholds survive serialization" {
+    let models = fixture_models()?
+    let input = models.prepare(fixture_request())?
+    assert input.payload.model == "local"
+    assert input.threshold == 0.7
+    assert !std.json.encode(input.payload).contains("criteria")
+    let request = fixture_request()
+    request.threshold = .Some(0.0)
+    request.model = .Some("other")
+    let alternate = models.prepare(move request)?
+    assert alternate.threshold == 0.0 && alternate.payload.model == "other"
+    let wire = r#"{"answers":{"billing":{"type":"noul","noul":0,"private":"x"}},"usage":{"input_tokens":1}}"#
+    let answer = verdict(alternate, wire)?
+    assert answer.selected.len() == 1 && answer.selected[0] == "billing"
+    assert !std.json.encode(answer).contains("private")
+    assert verdict(input, wire)?.selected.is_empty()
+}
+
+test "private listener allows loopback, RFC1918 and tailnet addresses only" {
+    assert private_ip("127.0.0.1")? == http.LOOPBACK
+    for ip in ["10.0.0.1", "172.16.0.1", "172.31.2.3", "192.168.1.7", "100.64.0.1", "100.127.0.1"] {
+        assert (try private_ip(ip)).is_ok()
+    }
+    for ip in ["0.0.0.0", "172.32.1.2", "172.15.1.2", "100.63.0.1", "100.128.0.1", "example.org"] {
+        assert (try private_ip(ip)).is_err()
+    }
+}
+
+test "questions validate option names, ordered levels and binary criteria" {
+    for q in [
+        r#"{"type":"noul","instructions":{"context":"test"},"criteria":{"true":"Yes","false":"No"}}"#,
+        r#"{"type":"choice","instructions":"Choose","criteria":{"a":"One","b":"Two"}}"#,
+        r#"{"type":"score","instructions":"Rate","criteria":["low","high"]}"#
+    ] { assert valid_question(std.json.decode<Question>(q)?) }
+    for q in [
+        r#"{"type":"noul","instructions":"","criteria":null}"#,
+        r#"{"type":"noul","instructions":"Try","criteria":{"true":"Yes","maybe":"No"}}"#,
+        r#"{"type":"choice","instructions":"Try","criteria":{"a":"A","a":"B"}}"#,
+        r#"{"type":"choice","instructions":"Try","criteria":{"a":"A","-b":"B"}}"#,
+        r#"{"type":"score","instructions":"Rate","criteria":["a",""]}"#,
+        r#"{"type":"score","instructions":"Rate","criteria":["a","b",1]}"#,
+        r#"{"type":"other","instructions":"Rate"}"#
+    ] { assert !valid_question(std.json.decode<Question>(q)?) }
+}
+
+test "backend answers must match the requested names, type and usage" {
+    let req = fixture_models()?.prepare(fixture_request())?
+    for wire in [
+        r#"{"answers":{"other":{"type":"noul","noul":0.8}},"usage":{"input_tokens":5}}"#,
+        r#"{"answers":{"billing":{"type":"noul","noul":1.1}},"usage":{"input_tokens":5}}"#,
+        r#"{"answers":{"billing":{"type":"noul","noul":0.1}},"usage":{"input_tokens":-1}}"#,
+        r#"{"answers":{"billing":{"type":"score","noul":0.1}},"usage":{"input_tokens":1}}"#,
+        r#"{"answers":{"billing":{"type":"noul","noul":0.1}},"usage":{"input_tokens":true}}"#
+    ] {
+        assert (try verdict(req, wire)) is .Err(Failure { status: 502, .. })
+    }
+}
+
+test "batch resolves every item before inference and returns successful items in order" {
+    let e = Engine { models: fixture_models()?, url: "http://127.0.0.1:8080/v1/systemone", timeout_ms: 5000 }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        let bad = fixture_request()
+        bad.model = .Some("missing")
+        assert (try e.batch([fixture_request(), move bad])) is .Err(Failure { status: 422, .. })
+        assert http.ClientStubCtrl.requests().is_empty()
+        http.ClientStubCtrl.on_post("/v1/systemone", 200,
+            r#"{"answers":{"billing":{"type":"noul","noul":0.7}},"usage":{"input_tokens":55}}"#)
+        let second = fixture_request()
+        second.threshold = .Some(0.8)
+        let batch = e.batch([fixture_request(), move second])?
+        assert batch.results[0].selected[0] == "billing"
+        assert batch.results[1].selected.is_empty()
+        assert http.ClientStubCtrl.requests().len() == 2 && e.pending() == 0
+    }
+}
+
+test "queue overflow does not contact the model or consume a permit" {
+    let e = Engine { models: fixture_models()?, url: "http://127.0.0.1:8080/v1/systemone", timeout_ms: 5000 }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
+        assert e.capacity.try_acquire(CAPACITY)
+        assert (try e.decide(fixture_request())) is .Err(Failure { status: 503, .. })
+        assert http.ClientStubCtrl.requests().is_empty()
+        assert e.pending() == CAPACITY
+        e.capacity.release(CAPACITY)
+        http.ClientStubCtrl.on_post("/v1/systemone", 500, "no input echo")
+        assert (try e.decide(fixture_request())) is .Err(Failure { status: 502, .. })
+        assert e.pending() == 0 && e.slot.available_permits() == 1
+    }
+}
