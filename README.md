@@ -108,14 +108,20 @@ For **Claude Code**:
 claude mcp add --transport http decisions "http://<tailscale-ip>:8188/mcp"
 ```
 
-For **Claude Desktop** (or other JSON-configured clients), add `decisions` to `mcpServers`:
+For **Claude Desktop**, use a local bridge because [cloud connectors can't reach your tailnet](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp). Install [Node.js LTS](https://nodejs.org/), open **Settings → Developer → Edit Config**, and merge `decisions` into `claude_desktop_config.json`. Restart Claude Desktop.
+
 ```json
 {
   "mcpServers": {
-    "decisions": { "url": "http://<tailscale-ip>:8188/mcp" }
+    "decisions": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote@0.21.0", "http://<tailscale-ip>:8188/mcp", "--allow-http", "--protocol", "auto"]
+    }
   }
 }
 ```
+
+Use `--allow-http` only on a trusted private network. Clients with native Streamable HTTP support can use the URL directly.
 
 ### Pi
 
