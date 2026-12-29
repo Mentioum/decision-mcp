@@ -4,7 +4,14 @@ A stateless, tools-only Streamable HTTP server for Blood. Mount it inside a Bloo
 
 ## Run a complete example
 
-From the [repository root](../..), run `blood pkg fetch` and then `blood run echo.main`. Connect an MCP client to `http://127.0.0.1:8190/mcp` or issue a request from another terminal.
+With [Blood 0.0.26](https://github.com/anomalyco/blood/blob/v0.0.26/README.md#get-started), Git and Clang 16+, run these commands from the [repository root](../..).
+
+```sh
+blood pkg fetch
+blood run echo.main
+```
+
+Connect a Streamable HTTP client to `http://127.0.0.1:8190/mcp` with no credentials, or send a request from another terminal using curl 7.82+.
 
 ```sh
 curl --fail-with-body http://127.0.0.1:8190/mcp \
