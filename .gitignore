@@ -40,3 +40,4 @@ dist/
 /decision-mcp
 /decision
 /decision-mcp.exe
+.decision-mcp.state

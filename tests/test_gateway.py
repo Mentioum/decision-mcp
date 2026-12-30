@@ -12,7 +12,16 @@ from mcp import Client, ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 REQUEST = {"state": "Please refund my last payment", "rubric": "support@1"}
-EXPECTED_TOOLS = {
+WRITE_TOOLS = {
+    "create_rubric",
+    "edit_rubric",
+    "delete_rubric",
+    "add_model",
+    "remove_model",
+    "set_default_model",
+}
+EXPECTED_TOOLS = WRITE_TOOLS | {
+    "get_rubric",
     "list_models",
     "list_rubrics",
     "status",
@@ -43,7 +52,11 @@ async def test_url_only_discovery(url, backend):
         assert client.protocol_version == "2026-07-28"
         tools = (await client.list_tools()).tools
         assert {t.name for t in tools} == EXPECTED_TOOLS
-        assert all(t.annotations.read_only_hint for t in tools)
+        assert {t.name for t in tools if not t.annotations.read_only_hint} == WRITE_TOOLS
+        assert {t.name for t in tools if t.annotations.destructive_hint} == {
+            "delete_rubric",
+            "remove_model",
+        }
         for name in ("list_models", "list_rubrics", "status"):
             result = await client.call_tool(name, {})
             assert result.structured_content and not result.is_error
@@ -296,3 +309,121 @@ async def test_mcp_bad_args_and_batch_preflight(url, backend):
         ]:
             assert (await client.call_tool(name, args)).is_error
         assert not backend.calls
+
+
+async def managed(client, tool, **args):
+    result = await client.call_tool(tool, args)
+    assert not result.is_error, result
+    assert json.loads(result.content[0].text) == result.structured_content
+    return result.structured_content
+
+
+async def test_manage_rubrics_and_models(start, backend, tmp_path):
+    state = tmp_path / "gateway.json"
+    seed = tmp_path / "support.json"
+    seed.write_bytes((ROOT / "examples" / "support-v1.json").read_bytes())
+    original = json.loads(seed.read_text())
+    new = {"name": "review", "version": 1, "description": "Review", "questions": QUESTIONS}
+    url = start(RUBRICS=tmp_path, STATE_FILE=state)
+    async with (
+        Client(url + "/mcp") as client,
+        httpx.AsyncClient(base_url=url, trust_env=False) as c,
+    ):
+        assert await managed(client, "get_rubric", rubric="support@1") == original
+        assert await managed(client, "create_rubric", **new) == {**new, "threshold": 0.5}
+        edited = await managed(
+            client, "edit_rubric", rubric="support@1", version=2, threshold=0, questions=QUESTIONS
+        )
+        assert edited == {**original, "version": 2, "threshold": 0, "questions": QUESTIONS}
+        assert await managed(client, "get_rubric", rubric="support@1") == original
+        await managed(client, "delete_rubric", rubric="support@1")
+        await managed(client, "add_model", model="demo")
+        await managed(client, "set_default_model", model="demo")
+        await managed(client, "remove_model", model="alternate")
+        assert not backend.calls
+        for name, path in [("list_models", "/v1/models"), ("list_rubrics", "/v1/rubrics")]:
+            assert await managed(client, name) == (await c.get(path)).json()
+        result = await managed(client, "classify", state="test", rubric="support@2")
+        assert result["threshold"] == 0 and result["model"] == "demo"
+        assert backend.calls[-1][2]["questions"] == QUESTIONS
+        assert (await c.post("/v1/decisions", json=REQUEST)).status_code == 422
+        assert (
+            await c.post("/v1/decisions", json={**DIRECT, "model": "alternate"})
+        ).status_code == 422
+
+    assert json.loads(seed.read_text()) == original
+    async with Client(start("--state-file", str(state), RUBRICS=tmp_path) + "/mcp") as client:
+        assert await managed(client, "list_models") == {"models": ["demo", "local"]}
+        rubrics = (await managed(client, "list_rubrics"))["rubrics"]
+        assert {r["id"] for r in rubrics} == {"review@1", "support@2"}
+        assert await managed(client, "get_rubric", rubric="support@2") == edited
+        await managed(client, "delete_rubric", rubric="review@1")
+        assert (await client.call_tool("get_rubric", {"rubric": "review@1"})).is_error
+
+
+async def test_management_rejections_leave_state_intact(start, tmp_path, backend):
+    state = tmp_path / "gateway.state"
+    async with Client(start(STATE_FILE=state) + "/mcp") as client:
+        old = await managed(client, "get_rubric", rubric="support@1")
+        await managed(client, "remove_model", model="alternate")
+        saved = state.read_bytes()
+        for name, args in [
+            ("create_rubric", old),
+            ("create_rubric", {**old, "version": 0}),
+            ("create_rubric", {**old, "name": "../bad"}),
+            ("create_rubric", {**old, "version": 2, "questions": {}}),
+            ("edit_rubric", {"rubric": "support@1", "version": 1, "threshold": 0}),
+            ("edit_rubric", {"rubric": "support@1", "version": 2, "threshold": -1}),
+            ("edit_rubric", {"rubric": "support@1", "version": 2, "questions": {"x": {}}}),
+            ("edit_rubric", {"rubric": "unknown@1", "version": 2}),
+            ("delete_rubric", {"rubric": "support"}),
+            ("add_model", {"model": "local"}),
+            ("add_model", {"model": "bad id"}),
+            ("remove_model", {"model": "local"}),
+            ("remove_model", {"model": "unknown"}),
+            ("set_default_model", {"model": "unknown"}),
+        ]:
+            assert (await client.call_tool(name, args)).is_error, (name, args)
+        assert saved == state.read_bytes()
+        assert await managed(client, "get_rubric", rubric="support@1") == old
+        assert await managed(client, "list_models") == {"models": ["local"]}
+        assert not backend.calls
+
+
+async def test_management_write_failure(start, tmp_path):
+    url = start(STATE_FILE=tmp_path / "missing" / "gateway.state")
+    async with Client(url + "/mcp") as client:
+        assert (await client.call_tool("add_model", {"model": "new"})).is_error
+        assert (await client.call_tool("delete_rubric", {"rubric": "support@1"})).is_error
+        assert await managed(client, "list_models") == {"models": ["local", "alternate"]}
+        assert await managed(client, "get_rubric", rubric="support@1")
+
+
+async def test_concurrent_management_and_batch_snapshot(start, tmp_path, backend):
+    seed = tmp_path / "support.json"
+    seed.write_bytes((ROOT / "examples" / "support-v1.json").read_bytes())
+    url = start(RUBRICS=tmp_path)
+    async with (
+        Client(url + "/mcp") as client,
+        httpx.AsyncClient(base_url=url, trust_env=False) as c,
+    ):
+        backend.gate.clear()
+        batch = asyncio.create_task(c.post("/v1/decisions/batch", json=[REQUEST, REQUEST]))
+        try:
+            async with asyncio.timeout(3):
+                while not backend.calls:
+                    await asyncio.sleep(0.01)
+                await asyncio.gather(
+                    managed(client, "delete_rubric", rubric="support@1"),
+                    managed(client, "set_default_model", model="alternate"),
+                    *(managed(client, "add_model", model=f"m{i}") for i in range(4)),
+                )
+        finally:
+            backend.gate.set()
+            response = await batch
+        assert [r["model"] for r in response.json()["results"]] == ["local", "local"]
+        assert (await c.get("/v1/rubrics")).json() == {"rubrics": []}
+        models = (await c.get("/v1/models")).json()["models"]
+        assert models[0] == "alternate" and set(models[1:]) == {"local", "m0", "m1", "m2", "m3"}
+        saved = json.loads((tmp_path / ".decision-mcp.state").read_bytes())
+        assert saved["models"] == models and saved["rubrics"] == {"support@1": None}

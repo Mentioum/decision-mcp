@@ -65,18 +65,25 @@ priv fn as_decision(call: mcp.http.ToolCall) -> Decision fails { Failure } {
 }
 
 priv fn invoke(e: Engine, call: mcp.http.ToolCall) -> http.Response
-    needs { http.Client, std.sys.Clock } fails { Failure }
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Failure }
 {
     match call.name {
         "list_models" | "list_rubrics" | "status" => {
             let args = call.decode<std.json.Value>() ?? fail invalid()
             if args.len() != 0 { fail invalid() }
             match call.name {
-                "list_models" => call.success(ModelList { models: e.models.ids.clone() })
-                "list_rubrics" => call.success(RubricList { rubrics: catalogue(e.models.rubrics) })
+                "list_models" => call.success(e.list_models())
+                "list_rubrics" => call.success(e.list_rubrics())
                 _ => call.success(Health { pending: e.pending() })
             }
         }
+        "get_rubric" => {
+            let arg = call.decode<RubricId>() ?? fail rejected_change("Supply a rubric ID")
+            let r = e.models.with { mut models => lookup(models, arg.rubric)? }
+            call.success(r)
+        }
+        "create_rubric" | "edit_rubric" | "delete_rubric"
+            | "add_model" | "remove_model" | "set_default_model" => manage(e, call)?
         "batch_decide" => {
             let args = call.decode<Requests>() ?? fail invalid()
             call.success(e.batch(move args.requests)?)
@@ -86,7 +93,7 @@ priv fn invoke(e: Engine, call: mcp.http.ToolCall) -> http.Response
 }
 
 priv fn mcp_request(server: mcp.http.Server, e: Engine, req: http.Request) -> http.Response
-    needs { http.Client, std.sys.Clock }
+    needs { http.Client, std.sys.Clock, std.sys.Fs }
 {
     match server.receive(req) {
         .Reply(response) => response
@@ -109,11 +116,14 @@ priv fn tool(move name: str, move description: str, properties: str, move requir
     for field in move required { fields.push(.Str(field)) }
     schema.push("required", .List(fields))
     schema.push("additionalProperties", .Bool(false))
+    let destructive = name == "delete_rubric" || name == "remove_model"
+    let writes = destructive || name == "create_rubric" || name == "edit_rubric"
+        || name == "add_model" || name == "set_default_model"
     mcp.http.Tool {
         name, description, input_schema: schema.finish(),
         output_schema: .Some(std.json.Value.parse(r#"{"type":"object","additionalProperties":true}"#)?),
         annotations: .Some(mcp.http.Annotations {
-            read_only_hint: true, destructive_hint: false, open_world_hint: false
+            read_only_hint: !writes, destructive_hint: destructive, open_world_hint: false
         })
     }
 }
@@ -169,13 +179,28 @@ priv fn tool_server() -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatal
             }}
         }
     """
+    let model_id = "{\"model\":$name}"
+    let rubric_id = "{\"rubric\":$rubric}"
+    let definition = """
+        "version":{"type":"integer","minimum":1},"description":$text,
+        "questions":$questions,"threshold":$threshold
+    """
     mcp.http.Server.new("decision-mcp", VERSION.clone(), [
         tool("decide", "Answer named binary (noul), choice and score questions together.", direct, ["state", "questions"])?,
         tool("classify", "Apply a versioned rubric and select binary labels at the threshold.", classify, ["state", "rubric"])?,
         tool("evaluate", "Test named yes/no conditions. Each value is a question.", evaluate, ["state", "conditions"])?,
         tool("score", "Rate one question on ordered levels, lowest first.", score, ["state", "question", "levels"])?,
         tool("batch_decide", "Run up to 16 decisions serially in input order.", batch, ["requests"])?,
-        tool("list_models", "List configured local model IDs without loading a model.", "{}", [])?,
+        tool("list_models", "List configured model IDs, default first.", "{}", [])?,
+        tool("add_model", "Register a model ID already served by the local backend.", model_id, ["model"])?,
+        tool("remove_model", "Remove a non-default model ID from the gateway.", model_id, ["model"])?,
+        tool("set_default_model", "Choose a configured model for decisions that omit model.", model_id, ["model"])?,
+        tool("get_rubric", "Read a complete rubric by name@version.", rubric_id, ["rubric"])?,
+        tool("create_rubric", "Publish a new rubric version. Threshold defaults to 0.5.",
+            "{\"name\":$name,$definition}", ["name", "version", "description", "questions"])?,
+        tool("edit_rubric", "Copy a rubric to a higher version. Omitted fields carry over. Questions replace the whole map.",
+            "{\"rubric\":$rubric,$definition}", ["rubric", "version"])?,
+        tool("delete_rubric", "Remove only the specified name@version.", rubric_id, ["rubric"])?,
         tool("list_rubrics", "List installed rubric IDs, descriptions and thresholds.", "{}", [])?,
         tool("status", "Check availability and queue depth without contacting the model.", "{}", [])?
     ])?

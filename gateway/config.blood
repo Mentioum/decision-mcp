@@ -31,6 +31,8 @@ priv struct Cli {
     models: str
     @cli.Command(env: "DECISION_RUBRICS", value_name: "DIR", help: "Load versioned JSON rubrics from this directory")
     rubrics: Option<str>
+    @cli.Command(env: "DECISION_STATE_FILE", value_name: "FILE", help: "Save MCP edits here (default .decision-mcp.state in the rubrics or working directory)")
+    state_file: Option<str>
     @cli.Command(env: "DECISION_TIMEOUT_MS", default: "300000", value_name: "MS", help: "Per-decision budget including queue time")
     timeout_ms: u64
     @cli.Command(env: "DECISION_PUBLIC_HOST", value_name: "HOST", help: "Additional Host header accepted from a DNS alias or private proxy")
@@ -65,8 +67,9 @@ priv fn load_token(file: Option<str>) -> Option<str> needs { std.sys.Fs } fails 
     .Some(token)
 }
 
-priv fn load_rubrics(directory: str) -> Map<str, Rubric> needs { std.sys.Fs } fails { StartupError } {
+priv fn load_rubrics(directory: str, state_file: str) -> Map<str, Rubric> needs { std.sys.Fs } fails { StartupError } {
     let files = std.sys.Fs.list(directory) ?? fail problem("Cannot list DECISION_RUBRICS")
+    let state_path = std.sys.Fs.resolve(state_file) ?? ""
     let names = Vec.new<str>()
     for entry in files {
         if entry.name.ends_with(".json") { names.push(entry.name.clone()) }
@@ -74,13 +77,11 @@ priv fn load_rubrics(directory: str) -> Map<str, Rubric> needs { std.sys.Fs } fa
     names.sort()
     let rubrics = Map.new<str, Rubric>()
     for name in names {
-        let bytes = std.sys.Fs.read(std.path.join(directory, name)) ?? fail problem("Cannot read rubric")
+        let path = std.path.join(directory, name)
+        if !state_path.is_empty() && (std.sys.Fs.resolve(path) ?? "") == state_path { continue }
+        let bytes = std.sys.Fs.read(path) ?? fail problem("Cannot read rubric")
         let r = std.json.decode_bytes<Rubric>(bytes) ?? fail problem("Invalid rubric JSON")
-        if !valid_name(r.name) || r.version == 0 || !valid_text(r.description) || !probability(r.threshold) {
-            fail problem("Invalid rubric metadata")
-        }
-        validate_questions(r.questions) ?? fail problem("Invalid rubric questions")
-        let id = "${r.name}@${r.version}"
+        let id = try { validate_rubric(r)? } catch { err => fail problem(err.message.clone()) }
         if rubrics.contains(id) { fail problem("Duplicate rubric version") }
         rubrics.insert(move id, move r)
     }
@@ -105,20 +106,21 @@ priv fn configure(args: Cli) -> Config needs { std.sys.Fs } fails { StartupError
         fail problem("Use a nonempty Tailscale login only behind a loopback proxy")
     }
     let ids = args.models.split(",")
-    if ids.is_empty() { fail problem("No models configured") }
-    for id in ids {
-        if !valid_name(id) { fail problem("Invalid DECISION_MODELS entry") }
-    }
+    if !valid_models(ids) { fail problem("Invalid or duplicate DECISION_MODELS entry") }
+    let state_file = args.state_file.clone() ?? std.path.join(args.rubrics ?? ".", ".decision-mcp.state")
+    if state_file.is_empty() { fail problem("DECISION_STATE_FILE needs a file path") }
     let rubrics = match args.rubrics {
-        .Some(dir) => load_rubrics(dir)?
+        .Some(dir) => load_rubrics(dir, state_file)?
         .None => Map.new<str, Rubric>()
     }
+    let models = Models { ids, rubrics }
+    restore(mut models, state_file)?
     let timeout_ms = args.timeout_ms
     if timeout_ms == 0 || timeout_ms > 86_400_000 { fail problem("Use a timeout from 1 ms to 24 hours") }
     Config {
         addr, port, access: Access { hosts, token: load_token(args.token_file)?, login: args.tailscale_user.clone() },
         engine: Engine {
-            models: Models { ids, rubrics }, timeout_ms,
+            models: std.sync.Mutex.new(move models), state_file, timeout_ms,
             url: "http://127.0.0.1:$backend/v1/systemone"
         }
     }

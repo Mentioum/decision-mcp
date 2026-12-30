@@ -119,7 +119,11 @@ struct Prepared {
     threshold: f64
 }
 
-struct Models { ids: Vec<str>, rubrics: Map<str, Rubric> }
+struct Models {
+    ids: Vec<str>
+    rubrics: Map<str, Rubric>
+    changes: Changes = Changes {}
+}
 
 fn Models.prepare(models: Models, move d: Decision) -> Prepared fails { Failure } {
     let Decision { state, questions, rubric, threshold, model } = move d

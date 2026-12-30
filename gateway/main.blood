@@ -51,6 +51,7 @@ pub fn main() -> u8 {
         } catch { usage => return cli.report(move usage) }
         try {
             let cfg = configure(args)?
+            defer cfg.engine.close()
             let tools = tool_server() ?? fail problem("Invalid MCP tool definitions")
             serve(cfg, tools)?
             0
