@@ -16,8 +16,8 @@ priv fn serve(cfg: Config, tools: mcp.http.Server)
     let worker_count = std.num.min(limits.queue_capacity + 4, max_workers)
     let max_body = limits.max_request_mib * MIB
     let pool = http.WorkerPool.new(http.WorkerConfig {
-        // MCP echoes full rubric definitions as both structured JSON and escaped text.
-        max_response_bytes: std.num.max(http.DEFAULT_WORKER_MAX_RESPONSE_BYTES, 4 * max_body),
+        // Allow a full JSON-RPC reply plus HTTP headers even after lowering max_body.
+        max_response_bytes: mcp.http.MAX_PAYLOAD_BYTES + 4096,
         workers: worker_count,
         offload: http.OffloadOptions { max_in_flight: std.num.max(32u64, worker_count) }
     }) ?? fail problem("Cannot start HTTP workers")

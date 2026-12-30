@@ -102,9 +102,9 @@ Flags override the corresponding environment variables. Run `./decision-mcp --he
 | `--token-file` | `DECISION_TOKEN_FILE` | None | Require a bearer token on every route |
 | `--tailscale-user` | `DECISION_TAILSCALE_USER` | None | Require an exact Tailscale Serve login on a loopback deployment |
 
-All six limits must be positive integers. Concurrency cannot exceed queue capacity. Each running or waiting decision occupies an HTTP worker, so the gateway reserves at least one additional worker for MCP discovery. If capacity is too large, startup reports the host’s worker limit. The HTTP parser supports up to 4,095 whole MiB per body.
+All six limits must be positive integers. Concurrency cannot exceed queue capacity. Each running or waiting decision occupies an HTTP worker, so the gateway reserves at least one additional worker for MCP discovery. If capacity is too large, startup reports the host’s worker limit. The JSON-RPC parser supports messages below 2 GiB, so both APIs accept a configured maximum of 2,047 whole MiB per request. Lowering this limit does not shrink the response limit for saved rubrics.
 
-The text limit applies to string states, string instructions, criteria labels, score questions and levels, condition descriptions and rubric descriptions. Structured states and instruction objects are subject to the HTTP body limit without a separate length check on each nested string. The gateway checks rubric files at startup and advertises the configured input limits in MCP tool schemas.
+The text limit applies to string states, string instructions, criteria labels, score questions and levels, condition descriptions and rubric descriptions. Structured states and instruction objects are subject to the HTTP body limit without a separate length check on each nested string. The gateway checks active rubric versions at startup after applying saved changes and advertises the configured input limits in MCP tool schemas.
 
 ### Sizing for bursts
 

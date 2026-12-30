@@ -88,7 +88,7 @@ priv fn invoke(e: Engine, call: mcp.http.ToolCall) -> http.Response
         "get_rubric" => {
             let arg = call.decode<RubricId>() ?? fail rejected_change("Supply a rubric ID")
             let r = e.models.with { mut models => lookup(models, arg.rubric)? }
-            call.success(r)
+            rubric_reply(call, r)?
         }
         "create_rubric" | "edit_rubric" | "delete_rubric"
             | "add_model" | "remove_model" | "set_default_model" => manage(e, call)?
@@ -103,7 +103,7 @@ priv fn invoke(e: Engine, call: mcp.http.ToolCall) -> http.Response
 priv fn mcp_request(server: mcp.http.Server, e: Engine, req: http.Request) -> http.Response
     needs { http.Client, std.sys.Clock, std.sys.Fs }
 {
-    match server.receive(req) {
+    match server.receive_with_limit(req, e.limits.max_request_mib * MIB) {
         .Reply(response) => response
         .Call(call) => match try invoke(e, call) {
             .Ok(response) => response

@@ -38,7 +38,7 @@ priv fn model_ids(ids: Vec<str>) -> Vec<str> fails { StartupError } {
     unique
 }
 
-priv fn restore(mut models: Models, path: str, limits: Limits) needs { std.sys.Fs } fails { StartupError } {
+priv fn restore(mut models: Models, path: str) needs { std.sys.Fs } fails { StartupError } {
     if !(std.sys.Fs.exists(path) ?? fail problem("Cannot check DECISION_STATE_FILE")) { return }
     let bytes = std.sys.Fs.read(path) ?? fail problem("Cannot read DECISION_STATE_FILE")
     let saved = std.json.decode_bytes<Changes>(bytes) ?? fail problem("Invalid DECISION_STATE_FILE")
@@ -48,9 +48,7 @@ priv fn restore(mut models: Models, path: str, limits: Limits) needs { std.sys.F
     for id in saved.rubrics.keys_view() {
         let .Some(value) = saved.rubrics.get_view(id) else { fail problem("Invalid saved rubric") }
         if value is .Some(r) {
-            let key = try { validate_rubric(r, limits)? } catch { err => fail problem("$id: ${err.message}") }
-            if key != id { fail problem("Mismatched saved rubric ID") }
-            models.rubrics.insert(move key, r.clone())
+            models.rubrics.insert(id.clone(), r.clone())
         } else {
             let _ = models.rubrics.remove(id)
         }
@@ -80,6 +78,16 @@ priv fn lookup(models: Models, id: str) -> Rubric fails { Failure } {
     models.rubrics.get(id) ?? fail rejected_change("Unknown rubric version")
 }
 
+// A saved rubric may be larger than today's request limit. Check the actual
+// encoded response before committing a new version.
+priv fn rubric_reply(call: mcp.http.ToolCall, r: Rubric) -> http.Response fails { Failure } {
+    let reply = call.success(r)
+    if reply.body is .Bytes(bytes) && bytes.len() > mcp.http.MAX_PAYLOAD_BYTES {
+        fail rejected_change("Rubric exceeds the JSON-RPC response size limit")
+    }
+    reply
+}
+
 priv fn publish(mut models: Models, call: mcp.http.ToolCall, limits: Limits) -> http.Response fails { Failure } {
     let r = if call.name == "create_rubric" {
         call.decode<Rubric>() ?? fail rejected_change("Invalid rubric definition")
@@ -99,7 +107,7 @@ priv fn publish(mut models: Models, call: mcp.http.ToolCall, limits: Limits) -> 
     }
     let id = validate_rubric(r, limits)?
     if models.rubrics.contains(id) { fail rejected_change("Duplicate rubric version") }
-    let response = call.success(r)
+    let response = rubric_reply(call, r)?
     models.changes.rubrics.insert(id.clone(), .Some(r.clone()))
     models.rubrics.insert(move id, move r)
     response

@@ -120,15 +120,25 @@ priv fn accepts_json(req: http.Request) -> bool {
     allowed
 }
 
+/// Largest message the JSON-RPC parser can represent.
+pub const MAX_PAYLOAD_BYTES: u64 = jsonrpc.MAX_SAFE_PAYLOAD_BYTES
+
 /// Pass a buffered request on the mounted path. The host should also impose a
 /// body limit on its HTTP parser and validate Host for its chosen listener.
 pub fn Server.receive(server: Server, req: http.Request) -> Incoming {
+    server.receive_with_limit(req, jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES)
+}
+
+/// Use the same byte limit as the host's HTTP parser, up to MAX_PAYLOAD_BYTES.
+pub fn Server.receive_with_limit(server: Server, req: http.Request, max_bytes: u64) -> Incoming {
     if has_header(req, "Origin") { return .Reply(http.Response.status(403)) }
     if req.method() != .Post { return .Reply(http.Response.wrong_method("POST")) }
     if !json_content(req) { return .Reply(http.Response.status(415)) }
     if !accepts_json(req) { return .Reply(http.Response.status(406)) }
 
-    let message = try jsonrpc.parse_message_bytes(req.body_bytes())
+    let message = try jsonrpc.parse_message_bytes_with(req.body_bytes(), jsonrpc.Options {
+        max_payload_bytes: max_bytes
+    })
     match move message {
         .Err(err) => {
             if err.kind is .ParseError { return reject(400, .Null, -32700, "Parse error") }

@@ -77,7 +77,7 @@ async def test_cli_overrides_environment(start):
     overrides = {
         "queue_capacity": 9,
         "max_concurrency": 2,
-        "max_request_mib": 4095,
+        "max_request_mib": 2047,
         "max_batch_size": 17,
         "max_questions": 150,
         "max_text_length": 20000,
@@ -108,7 +108,7 @@ def startup_error(binary, backend, **options):
         *((key, 0) for key in DEFAULTS if key != "timeout_ms"),
         ("max_concurrency", 5),
         ("queue_capacity", 2**64 - 1),
-        ("max_request_mib", 4096),
+        ("max_request_mib", 2048),
         ("max_request_mib", 2**44),
         ("max_questions", 2**64),
         ("max_batch_size", -1),
@@ -135,6 +135,21 @@ def test_rubric_limits(binary, backend, tmp_path, start):
     url = start(**options)
     with httpx.Client(base_url=url, trust_env=False) as c:
         assert c.post("/v1/decisions", json={"state": "test", "rubric": "r@1"}).status_code == 200
+
+
+async def test_deleted_rubric_does_not_block_tighter_limits(start, tmp_path):
+    rubric = {
+        "name": "r",
+        "version": 1,
+        "description": "Test",
+        "questions": dict.fromkeys("ab", QUESTION),
+    }
+    (tmp_path / "seed.json").write_text(json.dumps(rubric))
+    async with httpx.AsyncClient(base_url=start(RUBRICS=tmp_path), trust_env=False) as c:
+        assert not (await rpc(c, tool_call("delete_rubric", rubric="r@1")))["isError"]
+    url = start(RUBRICS=tmp_path, MAX_QUESTIONS=1)
+    async with httpx.AsyncClient(base_url=url, trust_env=False) as c:
+        assert (await c.get("/v1/rubrics")).json() == {"rubrics": []}
 
 
 async def test_live_schemas_and_validation(start, backend, tmp_path):
@@ -206,7 +221,7 @@ async def test_limits_on_managed_versions(start, binary, backend, tmp_path):
 
 
 async def test_larger_limits_and_whole_body_boundary(start, backend):
-    url = start(MAX_REQUEST_MIB=2, MAX_BATCH_SIZE=17, MAX_QUESTIONS=129, MAX_TEXT_LENGTH=16001)
+    url = start(MAX_REQUEST_MIB=17, MAX_BATCH_SIZE=17, MAX_QUESTIONS=129, MAX_TEXT_LENGTH=16001)
     requests = [
         {"state": "x" * 16001, "questions": {f"q{i}": QUESTION for i in range(129)}},
         *([REQUEST] * 16),
@@ -216,7 +231,7 @@ async def test_larger_limits_and_whole_body_boundary(start, backend):
             ("/v1/decisions/batch", requests),
             ("/mcp", tool_call("batch_decide", requests=requests)),
         ]:
-            body = json.dumps(data).encode().ljust(2 * 2**20)
+            body = json.dumps(data).encode().ljust(17 * 2**20)
             headers = {"Content-Type": "application/json"}
             response = await c.post(path, content=body, headers=headers)
             assert response.status_code == 200
@@ -232,6 +247,14 @@ async def test_large_rubric_reply_reaches_client(start, tmp_path):
     async with httpx.AsyncClient(base_url=url, trust_env=False) as c:
         result = await rpc(c, tool_call("create_rubric", **args))
         assert result["structuredContent"]["questions"] == args["questions"]
+    # Reading or publishing a copy must still work under the default 1 MiB request cap.
+    async with httpx.AsyncClient(base_url=start(RUBRICS=tmp_path), trust_env=False) as c:
+        for message in [
+            tool_call("get_rubric", rubric="large@1"),
+            tool_call("edit_rubric", rubric="large@1", version=2),
+        ]:
+            result = await rpc(c, message)
+            assert result["structuredContent"]["questions"] == args["questions"]
 
 
 async def test_full_queue_keeps_discovery_responsive(start, backend):
