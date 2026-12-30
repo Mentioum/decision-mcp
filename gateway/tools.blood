@@ -7,7 +7,15 @@ struct ModelList { models: Vec<str> }
 struct RubricList { rubrics: Vec<Summary> }
 
 @derive(std.Json)
-struct Health { status: str = "ok", pending: u64, inference: str = "not probed" }
+struct Health {
+    status: str = "ok"
+    pending: u64
+    running: u64
+    waiting: u64
+    available: u64
+    limits: Limits
+    inference: str = "not probed"
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -74,7 +82,7 @@ priv fn invoke(e: Engine, call: mcp.http.ToolCall) -> http.Response
             match call.name {
                 "list_models" => call.success(e.list_models())
                 "list_rubrics" => call.success(e.list_rubrics())
-                _ => call.success(Health { pending: e.pending() })
+                _ => call.success(e.health())
             }
         }
         "get_rubric" => {
@@ -104,8 +112,7 @@ priv fn mcp_request(server: mcp.http.Server, e: Engine, req: http.Request) -> ht
     }
 }
 
-// These fragments describe the wire contract. They contain no request,
-// rubric, model or configuration data.
+// Only validated numeric limits are interpolated into schema fragments.
 priv fn tool(move name: str, move description: str, properties: str, move required: Vec<str>)
     -> mcp.http.Tool fails { std.json.Bad }
 {
@@ -128,15 +135,19 @@ priv fn tool(move name: str, move description: str, properties: str, move requir
     }
 }
 
-priv fn tool_server() -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatalog } {
-    let text = r#"{"type":"string","minLength":1,"maxLength":16000}"#
+priv fn tool_server(limits: Limits) -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatalog } {
+    let text = """
+        {"type":"string","minLength":1,"maxLength":${limits.max_text_length}}
+    """
     let name = r#"{"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$"}"#
-    let state = r#"{"anyOf":[{"type":"string","minLength":1,"maxLength":16000},{"type":"object","minProperties":1},{"type":"array","minItems":1}]}"#
+    let state = """
+        {"anyOf":[$text,{"type":"object","minProperties":1},{"type":"array","minItems":1}]}
+    """
     let threshold = r#"{"type":"number","minimum":0,"maximum":1}"#
     let rubric = r#"{"type":"string","description":"Installed name@version","maxLength":117}"#
     let questions = """
         {
-            "type":"object", "minProperties":1, "maxProperties":128, "propertyNames":$name,
+            "type":"object", "minProperties":1, "maxProperties":${limits.max_questions}, "propertyNames":$name,
             "additionalProperties":{
                 "type":"object", "additionalProperties":false, "required":["type","instructions"],
                 "properties":{
@@ -160,7 +171,7 @@ priv fn tool_server() -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatal
     let evaluate = """
         {
             $common, "threshold":$threshold,
-            "conditions":{"type":"object","minProperties":1,"maxProperties":128,
+            "conditions":{"type":"object","minProperties":1,"maxProperties":${limits.max_questions},
                           "propertyNames":$name,"additionalProperties":$text}
         }
     """
@@ -172,7 +183,7 @@ priv fn tool_server() -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatal
     """
     let batch = """
         {
-            "requests":{"type":"array","minItems":1,"maxItems":16,"items":{
+            "requests":{"type":"array","minItems":1,"maxItems":${limits.max_batch_size},"items":{
                 "type":"object","additionalProperties":false,"required":["state"],
                 "properties":{$common,"rubric":$rubric,"questions":$questions,"threshold":$threshold},
                 "oneOf":[{"required":["questions"]},{"required":["rubric"]}]
@@ -186,11 +197,11 @@ priv fn tool_server() -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatal
         "questions":$questions,"threshold":$threshold
     """
     mcp.http.Server.new("decision-mcp", VERSION.clone(), [
-        tool("decide", "Answer named binary (noul), choice and score questions together.", direct, ["state", "questions"])?,
+        tool("decide", "Answer up to ${limits.max_questions} named binary (noul), choice and score questions together.", direct, ["state", "questions"])?,
         tool("classify", "Apply a versioned rubric and select binary labels at the threshold.", classify, ["state", "rubric"])?,
-        tool("evaluate", "Test named yes/no conditions. Each value is a question.", evaluate, ["state", "conditions"])?,
+        tool("evaluate", "Test up to ${limits.max_questions} named yes/no conditions. Each value is a question.", evaluate, ["state", "conditions"])?,
         tool("score", "Rate one question on ordered levels, lowest first.", score, ["state", "question", "levels"])?,
-        tool("batch_decide", "Run up to 16 decisions serially in input order.", batch, ["requests"])?,
+        tool("batch_decide", "Run up to ${limits.max_batch_size} decisions serially in input order.", batch, ["requests"])?,
         tool("list_models", "List configured model IDs, default first.", "{}", [])?,
         tool("add_model", "Register a model ID already served by the local backend.", model_id, ["model"])?,
         tool("remove_model", "Remove a non-default model ID from the gateway.", model_id, ["model"])?,
@@ -202,6 +213,6 @@ priv fn tool_server() -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatal
             "{\"rubric\":$rubric,$definition}", ["rubric", "version"])?,
         tool("delete_rubric", "Remove only the specified name@version.", rubric_id, ["rubric"])?,
         tool("list_rubrics", "List installed rubric IDs, descriptions and thresholds.", "{}", [])?,
-        tool("status", "Check availability and queue depth without contacting the model.", "{}", [])?
+        tool("status", "Check limits and queue usage without contacting the model.", "{}", [])?
     ])?
 }

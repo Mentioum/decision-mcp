@@ -35,12 +35,58 @@ priv struct Cli {
     state_file: Option<str>
     @cli.Command(env: "DECISION_TIMEOUT_MS", default: "300000", value_name: "MS", help: "Per-decision budget including queue time")
     timeout_ms: u64
+    @cli.Command(env: "DECISION_QUEUE_CAPACITY", default: "4", value_name: "N", help: "Running and waiting decisions combined")
+    queue_capacity: u64
+    @cli.Command(env: "DECISION_MAX_CONCURRENCY", default: "1", value_name: "N", help: "Simultaneous calls to the local model server")
+    max_concurrency: u64
+    @cli.Command(env: "DECISION_MAX_REQUEST_MIB", default: "1", value_name: "MIB", help: "Maximum HTTP body size in MiB, including a whole batch")
+    max_request_mib: u64
+    @cli.Command(env: "DECISION_MAX_BATCH_SIZE", default: "16", value_name: "N", help: "Maximum decisions per batch")
+    max_batch_size: u64
+    @cli.Command(env: "DECISION_MAX_QUESTIONS", default: "128", value_name: "N", help: "Maximum questions per decision or rubric")
+    max_questions: u64
+    @cli.Command(env: "DECISION_MAX_TEXT_LENGTH", default: "16000", value_name: "N", help: "Maximum characters per validated text field")
+    max_text_length: u64
     @cli.Command(env: "DECISION_PUBLIC_HOST", value_name: "HOST", help: "Additional Host header accepted from a DNS alias or private proxy")
     public_host: Option<str>
     @cli.Command(env: "DECISION_TOKEN_FILE", value_name: "FILE", help: "Optionally require a bearer token read from this file")
     token_file: Option<str>
     @cli.Command(env: "DECISION_TAILSCALE_USER", value_name: "LOGIN", help: "Optionally check a Tailscale Serve identity on loopback")
     tailscale_user: Option<str>
+}
+
+priv const MIB: u64 = 1_048_576
+
+@derive(std.Json, Copy)
+struct Limits {
+    queue_capacity: u64
+    max_concurrency: u64
+    max_request_mib: u64
+    max_batch_size: u64
+    max_questions: u64
+    max_text_length: u64
+    timeout_ms: u64
+}
+
+priv fn checked_limits(args: Cli) -> Limits fails { StartupError } {
+    if args.queue_capacity == 0 { fail problem("DECISION_QUEUE_CAPACITY must be positive") }
+    if args.max_concurrency == 0 || args.max_concurrency > args.queue_capacity {
+        fail problem("DECISION_MAX_CONCURRENCY must be between 1 and DECISION_QUEUE_CAPACITY")
+    }
+    // Blood HTTP uses 32-bit spans for the request head and body together.
+    let max_mib = std.u32.MAX.to_u64() / MIB
+    if args.max_request_mib == 0 || args.max_request_mib > max_mib {
+        fail problem("DECISION_MAX_REQUEST_MIB must be between 1 and $max_mib")
+    }
+    if args.max_batch_size == 0 { fail problem("DECISION_MAX_BATCH_SIZE must be positive") }
+    if args.max_questions == 0 { fail problem("DECISION_MAX_QUESTIONS must be positive") }
+    if args.max_text_length == 0 { fail problem("DECISION_MAX_TEXT_LENGTH must be positive") }
+    if args.timeout_ms == 0 || args.timeout_ms > 86_400_000 { fail problem("Use a timeout from 1 ms to 24 hours") }
+    Limits {
+        queue_capacity: args.queue_capacity, max_concurrency: args.max_concurrency,
+        max_request_mib: args.max_request_mib, max_batch_size: args.max_batch_size,
+        max_questions: args.max_questions, max_text_length: args.max_text_length, timeout_ms: args.timeout_ms
+    }
 }
 
 /// Default to this machine. Sharing requires a specific private interface, so a
@@ -67,7 +113,7 @@ priv fn load_token(file: Option<str>) -> Option<str> needs { std.sys.Fs } fails 
     .Some(token)
 }
 
-priv fn load_rubrics(directory: str, state_file: str) -> Map<str, Rubric> needs { std.sys.Fs } fails { StartupError } {
+priv fn load_rubrics(directory: str, state_file: str, limits: Limits) -> Map<str, Rubric> needs { std.sys.Fs } fails { StartupError } {
     let files = std.sys.Fs.list(directory) ?? fail problem("Cannot list DECISION_RUBRICS")
     let state_path = std.sys.Fs.resolve(state_file) ?? ""
     let names = Vec.new<str>()
@@ -81,7 +127,7 @@ priv fn load_rubrics(directory: str, state_file: str) -> Map<str, Rubric> needs 
         if !state_path.is_empty() && (std.sys.Fs.resolve(path) ?? "") == state_path { continue }
         let bytes = std.sys.Fs.read(path) ?? fail problem("Cannot read rubric")
         let r = std.json.decode_bytes<Rubric>(bytes) ?? fail problem("Invalid rubric JSON")
-        let id = try { validate_rubric(r)? } catch { err => fail problem(err.message.clone()) }
+        let id = try { validate_rubric(r, limits)? } catch { err => fail problem("$name: ${err.message}") }
         if rubrics.contains(id) { fail problem("Duplicate rubric version") }
         rubrics.insert(move id, move r)
     }
@@ -108,19 +154,15 @@ priv fn configure(args: Cli) -> Config needs { std.sys.Fs } fails { StartupError
     let ids = model_ids(args.models.split(","))?
     let state_file = args.state_file.clone() ?? std.path.join(args.rubrics ?? ".", ".decision-mcp.state")
     if state_file.is_empty() { fail problem("DECISION_STATE_FILE needs a file path") }
+    let limits = checked_limits(args)?
     let rubrics = match args.rubrics {
-        .Some(dir) => load_rubrics(dir, state_file)?
+        .Some(dir) => load_rubrics(dir, state_file, limits)?
         .None => Map.new<str, Rubric>()
     }
     let models = Models { ids, rubrics }
-    restore(mut models, state_file)?
-    let timeout_ms = args.timeout_ms
-    if timeout_ms == 0 || timeout_ms > 86_400_000 { fail problem("Use a timeout from 1 ms to 24 hours") }
+    restore(mut models, state_file, limits)?
     Config {
         addr, port, access: Access { hosts, token: load_token(args.token_file)?, login: args.tailscale_user.clone() },
-        engine: Engine {
-            models: std.sync.Mutex.new(move models), state_file, timeout_ms,
-            url: "http://127.0.0.1:$backend/v1/systemone"
-        }
+        engine: Engine.new(move models, move state_file, "http://127.0.0.1:$backend/v1/systemone", limits)
     }
 }

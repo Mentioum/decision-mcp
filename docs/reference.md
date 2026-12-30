@@ -10,7 +10,7 @@
 | `classify` | Apply a versioned rubric | `state`, `rubric`, optional `threshold` |
 | `evaluate` | Test yes/no conditions | `state`, `conditions` mapping names to questions, optional `threshold` |
 | `score` | Rate one question | `state`, `question`, `levels` ordered low to high |
-| `batch_decide` | Run 1–16 decisions sequentially | `requests` array |
+| `batch_decide` | Run decisions sequentially (1–16 by default) | `requests` array |
 | `list_rubrics` | List rubric IDs, descriptions, sizes and thresholds | None |
 | `get_rubric` | Read a complete definition | `rubric` as `name@version` |
 | `create_rubric` | Publish a new definition | `name`, `version`, `description`, `questions`, optional `threshold` |
@@ -20,7 +20,7 @@
 | `add_model` | Register an ID served by the backend | `model` |
 | `set_default_model` | Select a configured ID for requests that omit the model | `model` |
 | `remove_model` | Remove a non-default ID | `model` |
-| `status` | Check availability and queue depth | None |
+| `status` | Check effective limits and queue usage | None |
 
 The four single-decision tools take an optional `model`. The batch accepts a model per item. Results are available as MCP structured content and JSON text.
 
@@ -50,10 +50,10 @@ The four single-decision tools take an optional `model`. The batch accepts a mod
 - `noul` returns the probability of true. Optional criteria can describe both `true` and `false`.
 - `choice` returns an option ID, probabilities and confidence. Supply 2–128 named options.
 - `score` returns an expected zero-based level, legend, probabilities and confidence. Supply 2–10 levels.
-- `POST /v1/decisions/batch` takes an array of 1–16 requests. All are validated before inference. Results appear in order under `results`. A backend error stops the batch. Earlier calls may already have run.
+- `POST /v1/decisions/batch` takes a nonempty array of requests (up to 16 by default). All are validated before inference. Results appear in order under `results`. A backend error stops the batch. Earlier calls may already have run.
 - `GET /v1/models`, `GET /v1/rubrics` and `GET /health` return metadata.
 
-Requests are limited to 1 MiB and 128 questions per decision. Text fields are limited to 16,000 characters. With Clef 2 the whole encoded request must fit in a physical batch. Size context, batch and microbatch together. The gateway admits four individual decisions at once and runs one inference at a time. The default per-decision timeout is 300 seconds including queue time. Give serial batches longer client timeouts.
+The MCP `status` tool and `GET /health` report the same data without contacting the model. The `limits` object contains the six [configurable limits](#configuration) and `timeout_ms`, using flag names with underscores. `running` counts decisions holding inference slots and `waiting` counts those waiting for one. `pending` is their sum. `available` is the remaining queue capacity.
 
 REST errors include 401 for invalid credentials when enabled, 403 for a disallowed host, browser origin or identity, 413 for oversize bodies, 415 for unsupported content type, 422 for invalid requests, 502 for backend failures, 503 for a full queue and 504 for a timeout.
 
@@ -92,9 +92,32 @@ Flags override the corresponding environment variables. Run `./decision-mcp --he
 | `--rubrics` | `DECISION_RUBRICS` | None | Directory of JSON rubric files |
 | `--state-file` | `DECISION_STATE_FILE` | `.decision-mcp.state` in the rubrics directory or, if unset, the working directory | JSON file for MCP changes, created on first write |
 | `--timeout-ms` | `DECISION_TIMEOUT_MS` | `300000` | Per-decision budget including queue time |
+| `--queue-capacity` | `DECISION_QUEUE_CAPACITY` | `4` | Running and waiting decisions combined |
+| `--max-concurrency` | `DECISION_MAX_CONCURRENCY` | `1` | Simultaneous calls to the backend |
+| `--max-request-mib` | `DECISION_MAX_REQUEST_MIB` | `1` | Entire HTTP body in MiB, including the MCP envelope or a whole batch |
+| `--max-batch-size` | `DECISION_MAX_BATCH_SIZE` | `16` | Decisions per batch |
+| `--max-questions` | `DECISION_MAX_QUESTIONS` | `128` | Questions per decision or rubric, including `evaluate` conditions |
+| `--max-text-length` | `DECISION_MAX_TEXT_LENGTH` | `16000` | Unicode characters per validated text field |
 | `--public-host` | `DECISION_PUBLIC_HOST` | None | Additional accepted Host header, including a nonstandard port |
 | `--token-file` | `DECISION_TOKEN_FILE` | None | Require a bearer token on every route |
 | `--tailscale-user` | `DECISION_TAILSCALE_USER` | None | Require an exact Tailscale Serve login on a loopback deployment |
+
+All six limits must be positive integers. Concurrency cannot exceed queue capacity. Each running or waiting decision occupies an HTTP worker, so the gateway reserves at least one additional worker for MCP discovery. If capacity is too large, startup reports the host’s worker limit. The HTTP parser supports up to 4,095 whole MiB per body.
+
+The text limit applies to string states, string instructions, criteria labels, score questions and levels, condition descriptions and rubric descriptions. Structured states and instruction objects are subject to the HTTP body limit without a separate length check on each nested string. The gateway checks rubric files at startup and advertises the configured input limits in MCP tool schemas.
+
+### Sizing for bursts
+
+This example accepts a burst of 12 decisions, runs two at a time and enables larger batches.
+
+```sh
+./decision-mcp --queue-capacity 12 --max-concurrency 2 --max-batch-size 32 --max-request-mib 4
+```
+
+- **Queue capacity** absorbs short bursts. In this example, two decisions can run while ten wait. At five seconds per decision with two parallel calls, the last pair finishes after about 30 seconds. Allow for variations in inference time and cold starts when setting `--timeout-ms`. A full queue rejects new decisions immediately.
+- **Concurrency** helps only if the backend can process more calls in parallel. Start at one, then measure latency, throughput and memory use as you raise it. Each active call can require additional model context and GPU memory. Larger queues and bodies also consume more gateway RAM because it buffers requests and validates whole batches.
+- **Batches** run sequentially in input order even with higher concurrency. Each item enters the shared queue separately and gets its own timeout (300 seconds by default), including time waiting for inference. Other requests may run between items. Set client and proxy timeouts long enough for the entire batch.
+- **Input size** has two separate constraints. Raising the HTTP limit can fit more decisions in a single request. Each decision, including the resolved questions, must still fit the model’s token budget. With Clef 2, the encoded decision must fit in a physical batch. Size `--ctx-size`, `--batch-size` and `--ubatch-size` together on the backend.
 
 ## Optional access controls
 

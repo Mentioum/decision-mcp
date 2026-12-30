@@ -1,5 +1,12 @@
 namespace decision
 
+priv fn fixture_limits() -> Limits {
+    Limits {
+        queue_capacity: 4, max_concurrency: 1, max_request_mib: 1, max_batch_size: 16,
+        max_questions: 128, max_text_length: 16_000, timeout_ms: 5000
+    }
+}
+
 priv fn fixture_models() -> Models fails { std.json.Bad } {
     let rubric = std.json.decode<Rubric>(r#"{
         "name":"support", "version":1, "description":"Sample", "threshold":0.7,
@@ -16,14 +23,14 @@ priv fn fixture_request() -> Decision {
 
 test "rubric defaults and explicit zero thresholds survive serialization" {
     let models = fixture_models()?
-    let input = models.prepare(fixture_request())?
+    let input = models.prepare(fixture_request(), fixture_limits())?
     assert input.payload.model == "local"
     assert input.threshold == 0.7
     assert !std.json.encode(input.payload).contains("criteria")
     let request = fixture_request()
     request.threshold = .Some(0.0)
     request.model = .Some("other")
-    let alternate = models.prepare(move request)?
+    let alternate = models.prepare(move request, fixture_limits())?
     assert alternate.threshold == 0.0 && alternate.payload.model == "other"
     let wire = r#"{"answers":{"billing":{"type":"noul","noul":0,"private":"x"}},"usage":{"input_tokens":1}}"#
     let answer = verdict(alternate, wire)?
@@ -47,7 +54,7 @@ test "questions validate option names, ordered levels and binary criteria" {
         r#"{"type":"noul","instructions":{"context":"test"},"criteria":{"true":"Yes","false":"No"}}"#,
         r#"{"type":"choice","instructions":"Choose","criteria":{"a":"One","b":"Two"}}"#,
         r#"{"type":"score","instructions":"Rate","criteria":["low","high"]}"#
-    ] { assert valid_question(std.json.decode<Question>(q)?) }
+    ] { assert valid_question(std.json.decode<Question>(q)?, fixture_limits()) }
     for q in [
         r#"{"type":"noul","instructions":"","criteria":null}"#,
         r#"{"type":"noul","instructions":"Try","criteria":{"true":"Yes","maybe":"No"}}"#,
@@ -56,11 +63,11 @@ test "questions validate option names, ordered levels and binary criteria" {
         r#"{"type":"score","instructions":"Rate","criteria":["a",""]}"#,
         r#"{"type":"score","instructions":"Rate","criteria":["a","b",1]}"#,
         r#"{"type":"other","instructions":"Rate"}"#
-    ] { assert !valid_question(std.json.decode<Question>(q)?) }
+    ] { assert !valid_question(std.json.decode<Question>(q)?, fixture_limits()) }
 }
 
 test "backend answers must match the requested names, type and usage" {
-    let req = fixture_models()?.prepare(fixture_request())?
+    let req = fixture_models()?.prepare(fixture_request(), fixture_limits())?
     for wire in [
         r#"{"answers":{"other":{"type":"noul","noul":0.8}},"usage":{"input_tokens":5}}"#,
         r#"{"answers":{"billing":{"type":"noul","noul":1.1}},"usage":{"input_tokens":5}}"#,
@@ -73,10 +80,7 @@ test "backend answers must match the requested names, type and usage" {
 }
 
 test "batch resolves every item before inference and returns successful items in order" {
-    let e = Engine {
-        models: std.sync.Mutex.new(fixture_models()?), state_file: "",
-        url: "http://127.0.0.1:8080/v1/systemone", timeout_ms: 5000
-    }
+    let e = Engine.new(fixture_models()?, "", "http://127.0.0.1:8080/v1/systemone", fixture_limits())
     defer e.close()
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let bad = fixture_request()
@@ -90,24 +94,21 @@ test "batch resolves every item before inference and returns successful items in
         let batch = e.batch([fixture_request(), move second])?
         assert batch.results[0].selected[0] == "billing"
         assert batch.results[1].selected.is_empty()
-        assert http.ClientStubCtrl.requests().len() == 2 && e.pending() == 0
+        assert http.ClientStubCtrl.requests().len() == 2 && e.health().pending == 0
     }
 }
 
 test "queue overflow does not contact the model or consume a permit" {
-    let e = Engine {
-        models: std.sync.Mutex.new(fixture_models()?), state_file: "",
-        url: "http://127.0.0.1:8080/v1/systemone", timeout_ms: 5000
-    }
+    let e = Engine.new(fixture_models()?, "", "http://127.0.0.1:8080/v1/systemone", fixture_limits())
     defer e.close()
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
-        assert e.capacity.try_acquire(CAPACITY)
+        assert e.capacity.try_acquire(e.limits.queue_capacity)
         assert (try e.decide(fixture_request())) is .Err(Failure { status: 503, .. })
         assert http.ClientStubCtrl.requests().is_empty()
-        assert e.pending() == CAPACITY
-        e.capacity.release(CAPACITY)
+        assert e.health().pending == e.limits.queue_capacity
+        e.capacity.release(e.limits.queue_capacity)
         http.ClientStubCtrl.on_post("/v1/systemone", 500, "no input echo")
         assert (try e.decide(fixture_request())) is .Err(Failure { status: 502, .. })
-        assert e.pending() == 0 && e.slot.available_permits() == 1
+        assert e.health().pending == 0 && e.slot.available_permits() == 1
     }
 }
