@@ -157,4 +157,10 @@ Any connected agent can now call `check_email_spam` with the email in `state`. A
 - [Tools, REST API & config (`docs/reference.md`)](docs/reference.md) — MCP tools, live rubric and model management, flags, and optional bearer-token / Tailscale user auth.
 - [`pkg/mcp.http`](https://github.com/Mentioum/decision-mcp/tree/v0.4.0/pkg/mcp.http) — the Blood Streamable HTTP MCP package used by this repo.
 
+## About me
+
+I’m [Jeremy Hindle (Mentioum)](https://mentioum.net/), co-founder and CTPO at Custodian. I also run [Hindle](https://h1nd.com/), an early-stage fund that backs Y Combinator founders.
+
+---
+
 [MIT License](LICENSE) · Clef 2 weights are Apache 2.0.
