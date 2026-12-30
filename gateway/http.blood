@@ -77,11 +77,11 @@ priv fn rest(e: Engine, route: u32, body: [u8]) -> http.Response
     http.Response.json(200, e.decide(move decision)?)
 }
 
-priv layer Worker(engine: Engine, server: mcp.http.Server): http.WorkerHandler
+priv layer Worker(engine: Engine): http.WorkerHandler
     needs { http.Client, std.sys.Clock, std.sys.Fs }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == MCP { return .Reply(mcp_request(server, engine, req)) }
+        if meta.route_id == MCP { return .Reply(mcp_request(engine, req)) }
         match try rest(engine, meta.route_id, req.body_bytes()) {
             .Ok(response) => .Reply(response)
             .Err(err) => .Reply(http.Response.json(err.status, ErrorBody { error: err.message.clone() }))

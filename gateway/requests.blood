@@ -79,17 +79,27 @@ struct Rubric {
     description: str
     questions: Map<str, Question>
     threshold: f64 = 0.5
+    @std.Json(omit_empty)
+    expose_as_tool: std.FieldPatch<bool> = .Unchanged
 }
 
 @derive(std.Json)
-struct Summary { id: str, description: str, questions: u64, threshold: f64 }
+struct Summary {
+    id: str
+    description: str
+    questions: u64
+    threshold: f64
+    @std.Json(omit_empty)
+    tool: Option<str> = .None
+}
 
 priv fn catalogue(rubrics: Map<str, Rubric>) -> Vec<Summary> {
     let summaries = Vec.new<Summary>()
     rubrics.for_each { id, r =>
         summaries.push(Summary {
             id: id.clone(), description: r.description.clone(),
-            questions: r.questions.len(), threshold: r.threshold
+            questions: r.questions.len(), threshold: r.threshold,
+            tool: if r.expose_as_tool.unwrap_or(false) { .Some(r.name.clone()) } else { .None }
         })
     }
     summaries

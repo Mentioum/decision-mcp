@@ -120,6 +120,22 @@ def test_invalid_limit(binary, backend, key, value):
     assert key in message.replace("-", "_")
 
 
+def test_rubric_tool_name_conflicts(binary, backend, tmp_path):
+    rubric = {
+        "name": "review",
+        "version": 1,
+        "description": "Review",
+        "questions": {"a": QUESTION},
+        "expose_as_tool": True,
+    }
+    first = tmp_path / "first.json"
+    first.write_text(json.dumps({**rubric, "name": "classify"}))
+    assert "built-in tool classify" in startup_error(binary, backend, RUBRICS=tmp_path)
+    first.write_text(json.dumps(rubric))
+    (tmp_path / "second.json").write_text(json.dumps({**rubric, "version": 2}))
+    assert "multiple versions exposed as review" in startup_error(binary, backend, RUBRICS=tmp_path)
+
+
 def test_rubric_limits(binary, backend, tmp_path, start):
     path = tmp_path / "test.json"
     rubric = {"name": "r", "version": 1, "description": "Test", "questions": {"a": QUESTION}}

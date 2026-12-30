@@ -80,7 +80,7 @@ test "backend answers must match the requested names, type and usage" {
 }
 
 test "batch resolves every item before inference and returns successful items in order" {
-    let e = Engine.new(fixture_models()?, "", "http://127.0.0.1:8080/v1/systemone", fixture_limits())
+    let e = Engine.new(fixture_models()?, "", "http://127.0.0.1:8080/v1/systemone", fixture_limits())?
     defer e.close()
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let bad = fixture_request()
@@ -99,7 +99,7 @@ test "batch resolves every item before inference and returns successful items in
 }
 
 test "queue overflow does not contact the model or consume a permit" {
-    let e = Engine.new(fixture_models()?, "", "http://127.0.0.1:8080/v1/systemone", fixture_limits())
+    let e = Engine.new(fixture_models()?, "", "http://127.0.0.1:8080/v1/systemone", fixture_limits())?
     defer e.close()
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         assert e.capacity.try_acquire(e.limits.queue_capacity)

@@ -7,11 +7,15 @@ namespace decision
 struct Changes {
     models: Option<Vec<str>> = .None
     rubrics: Map<str, Option<Rubric>> = Map.new<str, Option<Rubric>>()
+    // Keep overrides independent of file-backed questions and descriptions.
+    @std.Json(omit_empty)
+    tool_exposure: Map<str, bool> = Map.new<str, bool>()
 }
 
 priv fn rejected_change(move message: str) -> Failure { Failure { status: 422, message } }
 
 priv fn validate_rubric(r: Rubric, limits: Limits) -> str fails { Failure } {
+    if r.expose_as_tool.is_clear() { fail rejected_change("expose_as_tool must be a boolean") }
     if !valid_name(r.name) || r.version == 0 || !probability(r.threshold) {
         fail rejected_change("Invalid rubric metadata")
     }
@@ -53,6 +57,11 @@ priv fn restore(mut models: Models, path: str) needs { std.sys.Fs } fails { Star
             let _ = models.rubrics.remove(id)
         }
     }
+    models.rubrics.for_each_mut { id, mut r =>
+        if saved.tool_exposure.get_view(id) is .Some(enabled) {
+            r.expose_as_tool = .Set(enabled)
+        }
+    }
     models.changes = move saved
 }
 
@@ -62,12 +71,17 @@ priv struct RubricId { rubric: str }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct SetRubricTool { rubric: str, expose_as_tool: bool }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct Edit {
     rubric: str
     version: u64
     description: Option<str> = .None
     questions: Option<Map<str, Question>> = .None
     threshold: Option<f64> = .None
+    expose_as_tool: std.FieldPatch<bool> = .Unchanged
 }
 
 @derive(std.Json)
@@ -102,15 +116,43 @@ priv fn publish(mut models: Models, call: mcp.http.ToolCall, limits: Limits) -> 
         if edit.version <= source.version { fail rejected_change("Choose a higher rubric version") }
         Rubric {
             name: source.name, version: edit.version, description: edit.description ?? source.description,
-            questions: edit.questions ?? source.questions, threshold: edit.threshold ?? source.threshold
+            questions: edit.questions ?? source.questions, threshold: edit.threshold ?? source.threshold,
+            expose_as_tool: if edit.expose_as_tool.is_unchanged() { source.expose_as_tool } else { edit.expose_as_tool }
         }
     }
+    // Only creation defaults on. Older files and saved versions stay unchanged.
+    if r.expose_as_tool.is_unchanged() && call.name == "create_rubric" { r.expose_as_tool = .Set(true) }
     let id = validate_rubric(r, limits)?
     if models.rubrics.contains(id) { fail rejected_change("Duplicate rubric version") }
     let response = rubric_reply(call, r)?
+    let _ = models.changes.tool_exposure.remove(id)
+    if r.expose_as_tool.unwrap_or(false) { unbind_other_versions(mut models, r.name, id) }
     models.changes.rubrics.insert(id.clone(), .Some(r.clone()))
     models.rubrics.insert(move id, move r)
     response
+}
+
+// A stable tool name points at exactly one version. Switching it is atomic,
+// and deleting the active version never silently re-enables an older one.
+priv fn unbind_other_versions(mut models: Models, name: str, selected: str) {
+    let previous: Option<str> = .None
+    models.rubrics.for_each_mut { id, mut r =>
+        if r.name == name && id != selected && r.expose_as_tool.unwrap_or(false) {
+            r.expose_as_tool = .Set(false)
+            previous = .Some(id.clone())
+        }
+    }
+    if previous is .Some(id) { models.changes.tool_exposure.insert(id.clone(), false) }
+}
+
+priv fn set_rubric_tool(mut models: Models, call: mcp.http.ToolCall) -> http.Response fails { Failure } {
+    let arg = call.decode<SetRubricTool>() ?? fail rejected_change("Supply a rubric ID and expose_as_tool boolean")
+    let r = lookup(models, arg.rubric)?
+    if arg.expose_as_tool { unbind_other_versions(mut models, r.name, arg.rubric) }
+    r.expose_as_tool = .Set(arg.expose_as_tool)
+    models.changes.tool_exposure.insert(arg.rubric.clone(), arg.expose_as_tool)
+    models.rubrics.insert(arg.rubric.clone(), move r)
+    call.success(arg)
 }
 
 priv fn update_models(mut models: Models, call: mcp.http.ToolCall) -> http.Response fails { Failure } {
@@ -147,13 +189,15 @@ priv fn manage(e: Engine, call: mcp.http.ToolCall) -> http.Response
 {
     e.writer.acquire(1)
     defer e.writer.release(1)
-    let next = e.models.with { mut models => models.clone() }
+    let next = e.live.with { mut live => live.models.clone() }
     let response = match call.name {
         "create_rubric" | "edit_rubric" => publish(mut next, call, e.limits)?
+        "set_rubric_tool" => set_rubric_tool(mut next, call)?
         "delete_rubric" => {
             let arg = call.decode<RubricId>() ?? fail rejected_change("Supply a rubric ID")
             if next.rubrics.remove(arg.rubric).is_none() { fail rejected_change("Unknown rubric version") }
             next.changes.rubrics.insert(arg.rubric.clone(), .None)
+            let _ = next.changes.tool_exposure.remove(arg.rubric)
             call.success(arg)
         }
         "add_model" | "remove_model" | "set_default_model" => update_models(mut next, call)?
@@ -162,9 +206,13 @@ priv fn manage(e: Engine, call: mcp.http.ToolCall) -> http.Response
     let encoded = std.json.encode(next.changes)
     // A file-backed definition may already be at the decoder's nesting limit.
     let _ = std.json.decode<Changes>(encoded) ?? fail rejected_change("Cannot reload nested rubric data")
+    let tools = tool_catalogue(next.rubrics, e.limits)?
     save_changes(e.state_file, encoded) ?? fail Failure {
         status: 500, message: "Cannot save changes. Check DECISION_STATE_FILE and its directory."
     }
-    e.models.with { mut models => models = move next }
+    let previous = e.live.with { mut live =>
+        std.mem.replace(mut live, Live.new(move next, move tools))
+    }
+    previous.server.release()
     response
 }

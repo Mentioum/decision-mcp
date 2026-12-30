@@ -21,6 +21,7 @@ Decision models take a state (text or JSON) and typed questions (`noul` yes/no, 
 - **Guardrails & checks** — testing yes/no conditions (secrets/PII, risky actions, policy checks) with configurable thresholds.
 - **Scoring & prioritization** — rating urgency, quality, relevance, or severity on an ordered scale.
 - **Consistent rubrics** — saving rules as versioned JSON rubrics so every agent applies the exact same criteria privately on your hardware.
+- **[Rubric to tool](docs/reference.md#rubric-to-tool)** (unreleased) — ask an agent to create a spam checker once. Any connected agent can then call `check_email_spam` to assess seven signals in one pass, including whether the email looks legitimate.
 
 > **Don't know how to do a step on your machine?**
 > Just ask your coding agent something specific—for example: *"Check my RAM and GPU, pick a Clef 2 quant, and run it with llama.cpp"*, *"Run Decision MCP at login on my Tailscale IP"*, or *"Connect this client to `http://<tailscale-ip>:8188/mcp`."*

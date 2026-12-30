@@ -39,6 +39,14 @@ priv struct Score {
 @std.Json(deny_unknown_fields)
 priv struct Requests { requests: Vec<Decision> }
 
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RubricCall {
+    state: std.json.Value
+    threshold: Option<f64> = .None
+    model: Option<str> = .None
+}
+
 priv fn as_decision(call: mcp.http.ToolCall) -> Decision fails { Failure } {
     match call.name {
         "decide" | "classify" => {
@@ -87,23 +95,37 @@ priv fn invoke(e: Engine, call: mcp.http.ToolCall) -> http.Response
         }
         "get_rubric" => {
             let arg = call.decode<RubricId>() ?? fail rejected_change("Supply a rubric ID")
-            let r = e.models.with { mut models => lookup(models, arg.rubric)? }
+            let r = e.live.with { mut live => lookup(live.models, arg.rubric)? }
             rubric_reply(call, r)?
         }
-        "create_rubric" | "edit_rubric" | "delete_rubric"
+        "create_rubric" | "edit_rubric" | "set_rubric_tool" | "delete_rubric"
             | "add_model" | "remove_model" | "set_default_model" => manage(e, call)?
         "batch_decide" => {
             let args = call.decode<Requests>() ?? fail invalid()
             call.success(e.batch(move args.requests)?)
         }
-        _ => call.success(e.decide(as_decision(call)?)?)
+        "decide" | "classify" | "evaluate" | "score" => call.success(e.decide(as_decision(call)?)?)
+        _ => {
+            let args = call.decode<RubricCall>() ?? fail invalid()
+            // Resolve the binding and prepare its questions in the same snapshot.
+            let request = e.live.with { mut live =>
+                let id = live.bindings.get(call.name) ?? fail rejected_change("Rubric tool no longer available")
+                live.models.prepare(Decision {
+                    state: args.state, rubric: .Some(id), model: args.model, threshold: args.threshold
+                }, e.limits)?
+            }
+            call.success(infer(e, request)?)
+        }
     }
 }
 
-priv fn mcp_request(server: mcp.http.Server, e: Engine, req: http.Request) -> http.Response
+priv fn mcp_request(e: Engine, req: http.Request) -> http.Response
     needs { http.Client, std.sys.Clock, std.sys.Fs }
 {
-    match server.receive_with_limit(req, e.limits.max_request_mib * MIB) {
+    let snapshot = e.live.with { mut live => live.server.share() }
+    let incoming = snapshot.with { server => server.receive_with_limit(req, e.limits.max_request_mib * MIB) }
+    snapshot.release()
+    match move incoming {
         .Reply(response) => response
         .Call(call) => match try invoke(e, call) {
             .Ok(response) => response
@@ -125,7 +147,7 @@ priv fn tool(move name: str, move description: str, properties: str, move requir
     schema.push("additionalProperties", .Bool(false))
     let destructive = name == "delete_rubric" || name == "remove_model"
     let writes = destructive || name == "create_rubric" || name == "edit_rubric"
-        || name == "add_model" || name == "set_default_model"
+        || name == "add_model" || name == "set_default_model" || name == "set_rubric_tool"
     mcp.http.Tool {
         name, description, input_schema: schema.finish(),
         output_schema: .Some(std.json.Value.parse(r#"{"type":"object","additionalProperties":true}"#)?),
@@ -135,7 +157,25 @@ priv fn tool(move name: str, move description: str, properties: str, move requir
     }
 }
 
-priv fn tool_server(limits: Limits) -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatalog } {
+struct ToolCatalogue {
+    server: mcp.http.Server
+    bindings: Map<str, str>
+}
+
+priv fn tool_catalogue(rubrics: Map<str, Rubric>, limits: Limits) -> ToolCatalogue fails { Failure } {
+    try {
+        build_tools(rubrics, limits)?
+    } catch {
+        std.json.Bad { .. } | mcp.http.BadCatalog { .. } => fail Failure {
+            status: 500, message: "Invalid MCP tool definitions"
+        }
+        _ => ?
+    }
+}
+
+priv fn build_tools(rubrics: Map<str, Rubric>, limits: Limits) -> ToolCatalogue
+    fails { std.json.Bad, mcp.http.BadCatalog, Failure }
+{
     let text = """
         {"type":"string","minLength":1,"maxLength":${limits.max_text_length}}
     """
@@ -196,7 +236,12 @@ priv fn tool_server(limits: Limits) -> mcp.http.Server fails { std.json.Bad, mcp
         "version":{"type":"integer","minimum":1},"description":$text,
         "questions":$questions,"threshold":$threshold
     """
-    mcp.http.Server.new("decision-mcp", VERSION.clone(), [
+    let setting = r#""type":"boolean","description":"Expose this version under its rubric name, replacing any previous version of the tool.""#
+    let exposure = "\"expose_as_tool\":{$setting}"
+    let create = """
+        {"name":$name,$definition,"expose_as_tool":{$setting,"default":true}}
+    """
+    let tools: Vec<mcp.http.Tool> = [
         tool("decide", "Answer up to ${limits.max_questions} named binary (noul), choice and score questions together.", direct, ["state", "questions"])?,
         tool("classify", "Apply a versioned rubric and select binary labels at the threshold.", classify, ["state", "rubric"])?,
         tool("evaluate", "Test up to ${limits.max_questions} named yes/no conditions. Each value is a question.", evaluate, ["state", "conditions"])?,
@@ -207,12 +252,35 @@ priv fn tool_server(limits: Limits) -> mcp.http.Server fails { std.json.Bad, mcp
         tool("remove_model", "Remove a non-default model ID from the gateway.", model_id, ["model"])?,
         tool("set_default_model", "Choose a configured model for decisions that omit model.", model_id, ["model"])?,
         tool("get_rubric", "Read a complete rubric by name@version.", rubric_id, ["rubric"])?,
-        tool("create_rubric", "Publish a new rubric version. Threshold defaults to 0.5.",
-            "{\"name\":$name,$definition}", ["name", "version", "description", "questions"])?,
+        tool("create_rubric", "Create a rubric. Defaults to threshold 0.5 and expose_as_tool true.",
+            create, ["name", "version", "description", "questions"])?,
         tool("edit_rubric", "Copy a rubric to a higher version. Omitted fields carry over. Questions replace the whole map.",
-            "{\"rubric\":$rubric,$definition}", ["rubric", "version"])?,
+            "{\"rubric\":$rubric,$definition,$exposure}", ["rubric", "version"])?,
+        tool("set_rubric_tool", "Show or hide a rubric version as a direct MCP tool without editing its questions.",
+            "{\"rubric\":$rubric,$exposure}", ["rubric", "expose_as_tool"])?,
         tool("delete_rubric", "Remove only the specified name@version.", rubric_id, ["rubric"])?,
-        tool("list_rubrics", "List installed rubric IDs, descriptions and thresholds.", "{}", [])?,
+        tool("list_rubrics", "List installed rubric IDs, descriptions, thresholds and active tool names.", "{}", [])?,
         tool("status", "Check limits and queue usage without contacting the model.", "{}", [])?
-    ])?
+    ]
+    let bindings = Map.new<str, str>()
+    for id in rubrics.keys_view() {
+        let .Some(r) = rubrics.get_view(id) else { fail invalid() }
+        if !r.expose_as_tool.unwrap_or(false) { continue }
+        for builtin in tools {
+            if builtin.name == r.name {
+                fail rejected_change("Rubric conflicts with built-in tool ${r.name}. Set expose_as_tool to false.")
+            }
+        }
+        if bindings.contains(r.name) { fail rejected_change("Multiple versions exposed as ${r.name}") }
+        bindings.insert(r.name.clone(), id.clone())
+    }
+    let names = bindings.keys()
+    names.sort()
+    let properties = "{$common,\"threshold\":$threshold}"
+    for key in names {
+        let id = bindings.get(key) ?? fail invalid()
+        let .Some(r) = rubrics.get_view(id) else { fail invalid() }
+        tools.push(tool(key.clone(), r.description.clone(), properties, ["state"])?)
+    }
+    ToolCatalogue { server: mcp.http.Server.new("decision_mcp", VERSION.clone(), move tools)?, bindings }
 }
