@@ -11,10 +11,12 @@
 | `evaluate` | Test yes/no conditions | `state`, `conditions` mapping names to questions, optional `threshold` |
 | `score` | Rate one question | `state`, `question`, `levels` ordered low to high |
 | `batch_decide` | Run decisions sequentially (1–16 by default) | `requests` array |
-| `list_rubrics` | List rubric IDs, descriptions, sizes and thresholds | None |
+| `list_rubrics` | List rubric IDs, descriptions, sizes, thresholds and active tool names | None |
 | `get_rubric` | Read a complete definition | `rubric` as `name@version` |
-| `create_rubric` | Publish a new definition | `name`, `version`, `description`, `questions`, optional `threshold` |
-| `edit_rubric` | Publish a copy at a higher version | `rubric`, `version`, optional `description`, `questions`, `threshold` |
+| `create_rubric` | Publish a new definition and, by default, a [direct tool](#rubric-to-tool) | `name`, `version`, `description`, `questions`, optional `threshold`, `expose_as_tool` |
+| `edit_rubric` | Publish a copy at a higher version | `rubric`, `version`, optional `description`, `questions`, `threshold`, `expose_as_tool` |
+| `set_rubric_tool` | Show or hide a direct tool without creating a version | `rubric` as `name@version`, `expose_as_tool` boolean |
+| `<rubric name>` | Apply the exposed version | `state`, optional `model`, `threshold` |
 | `delete_rubric` | Remove one version | `rubric` as `name@version` |
 | `list_models` | List configured model IDs, default first | None |
 | `add_model` | Register an ID served by the backend | `model` |
@@ -22,7 +24,7 @@
 | `remove_model` | Remove a non-default ID | `model` |
 | `status` | Check effective limits and queue usage | None |
 
-The four single-decision tools take an optional `model`. The batch accepts a model per item. Results are available as MCP structured content and JSON text.
+Single-decision tools take an optional `model`. The batch accepts a model per item. Results are available as MCP structured content and JSON text.
 
 ## REST API
 
@@ -62,6 +64,123 @@ REST errors include 401 for invalid credentials when enabled, 403 for a disallow
 Copy the [sample rubric](../examples/support-v1.json) to a private directory outside the checkout and pass its directory to `--rubrics`. Each JSON file has a name, a positive integer version, a description, a questions map and an optional binary threshold (default 0.5). Files load at startup. Duplicate `name@version` IDs stop startup. Keep old files and increment the version when a definition changes.
 
 Choose thresholds against a separate validation set. Check permissions and required inputs in your own application before acting on an answer. The gateway never executes decisions.
+
+## Rubric to tool
+
+### Create a spam email checker
+
+Ask an agent connected to `decision_mcp` to set up a reusable check.
+
+> Create a tool called `check_email_spam` using the seven questions below. Score each signal separately and flag any that reach 85% probability. I want to distinguish newsletters I signed up for from unsolicited sales pitches.
+
+| Signal | Question |
+| --- | --- |
+| `spam` | Is this unsolicited or unwanted promotional content? |
+| `phishing` | Does it attempt to obtain sensitive information through deception? |
+| `scam` | Does it contain a fraudulent or misleading offer? |
+| `advertising` | Is its primary purpose commercial promotion? |
+| `automation` | Does it appear to be mass-generated outreach? |
+| `manipulation` | Does it use artificial urgency or emotional pressure? |
+| `legitimate` | Is this a genuine, relevant communication? |
+
+The agent calls `create_rubric` once. **`expose_as_tool` defaults to `true`**, so the rubric name becomes a callable tool. Pass `false` to keep a draft available through `classify` alone.
+
+<details>
+<summary>Show the JSON arguments for <code>create_rubric</code></summary>
+
+```json
+{
+  "name": "check_email_spam",
+  "version": 1,
+  "description": "Assess seven email signals, including spam, phishing and legitimacy. Include the sender, subject, body and any known subscription history.",
+  "threshold": 0.85,
+  "questions": {
+    "spam": {
+      "type": "noul",
+      "instructions": "Is this unsolicited or unwanted promotional content?"
+    },
+    "phishing": {
+      "type": "noul",
+      "instructions": "Does it attempt to obtain sensitive information through deception?"
+    },
+    "scam": {
+      "type": "noul",
+      "instructions": "Does it contain a fraudulent or misleading offer?"
+    },
+    "advertising": {
+      "type": "noul",
+      "instructions": "Is its primary purpose commercial promotion?"
+    },
+    "automation": {
+      "type": "noul",
+      "instructions": "Does it appear to be mass-generated outreach?"
+    },
+    "manipulation": {
+      "type": "noul",
+      "instructions": "Does it use artificial urgency or emotional pressure?"
+    },
+    "legitimate": {
+      "type": "noul",
+      "instructions": "Is this a genuine, relevant communication?"
+    }
+  }
+}
+```
+
+</details>
+
+### Check an email
+
+Any connected agent can now call `check_email_spam` with just the email and relevant context. Clients may display the tool as `decision_mcp.check_email_spam`.
+
+```json
+{
+  "state": {
+    "from": "Alex <sales@lead-depot.example>",
+    "subject": "10,000 new customers by Friday",
+    "body": "Buy our exclusive list of 10,000 verified contacts for £49. Reply YES for a free sample.",
+    "subscribed": false
+  }
+}
+```
+
+Each `noul` value is the probability of a “yes” answer. Several signals can apply to one message, as in this shortened illustrative result.
+
+```json
+{
+  "rubric": "check_email_spam@1",
+  "answers": {
+    "spam": {"type": "noul", "noul": 0.97},
+    "phishing": {"type": "noul", "noul": 0.06},
+    "scam": {"type": "noul", "noul": 0.72},
+    "advertising": {"type": "noul", "noul": 0.99},
+    "automation": {"type": "noul", "noul": 0.91},
+    "manipulation": {"type": "noul", "noul": 0.38},
+    "legitimate": {"type": "noul", "noul": 0.04}
+  },
+  "threshold": 0.85,
+  "selected": ["spam", "advertising", "automation"]
+}
+```
+
+Here, `spam`, `advertising` and `automation` reach the 0.85 threshold. A newsletter the recipient requested could score highly on `advertising`, `automation` and `legitimate` while scoring low on `spam`. Use the individual signals when deciding which messages to review. The checker leaves the email in place.
+
+The result matches `classify` with `rubric: "check_email_spam@1"`. The caller can override `model` and `threshold` for an individual check.
+
+### Manage the tool
+
+To hide the tool, call `set_rubric_tool` with the following arguments. Change `false` to `true` to bring it back.
+
+```json
+{"rubric": "check_email_spam@1", "expose_as_tool": false}
+```
+
+- Each name exposes one version at a time. Enabling a different version switches the tool to it. Disabling or deleting the active version removes the tool. Older versions remain available by ID through `classify`.
+- `edit_rubric` inherits the source version's current setting. Pass `expose_as_tool: false` to try a new version while leaving the current tool in place.
+- `list_rubrics` and `GET /v1/rubrics` show a `tool` field on the active version. Changes persist across restarts and appear on the next `tools/list`. Refresh or reconnect clients that cache tools.
+- Existing saved versions and JSON files without this setting stay unexposed. To expose a file-backed rubric, add `"expose_as_tool": true` to the file before startup or use `set_rubric_tool` at runtime. Saved settings override the file. Startup rejects multiple exposed versions of the same name. Built-in tool names are reserved for direct calls.
+
+All clients with management access can change the tools and descriptions other agents see. Only grant access to trusted clients. Hiding a tool does not restrict access to the underlying rubric.
 
 ## Managing rubrics and models
 

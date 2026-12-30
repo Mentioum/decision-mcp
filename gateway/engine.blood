@@ -104,8 +104,20 @@ priv fn verdict(request: Prepared, data: [u8]) -> Verdict fails { Failure } {
     }
 }
 
+// Publish the server and its rubric bindings together. Workers share the
+// immutable server while parsing requests, without holding the catalogue lock.
+struct Live {
+    models: Models
+    bindings: Map<str, str>
+    server: std.sync.Shared<mcp.http.Server>
+}
+
+fn Live.new(move models: Models, move tools: ToolCatalogue) -> Live {
+    Live { models, bindings: tools.bindings, server: std.sync.Shared.new(tools.server) }
+}
+
 struct Engine {
-    models: std.sync.Mutex<Models>
+    live: std.sync.Mutex<Live>
     state_file: str
     writer: std.sync.Semaphore = std.sync.Semaphore.new(1)
     url: str
@@ -114,22 +126,23 @@ struct Engine {
     slot: std.sync.Semaphore
 }
 
-fn Engine.new(move models: Models, move state_file: str, move url: str, limits: Limits) -> Engine {
+fn Engine.new(move models: Models, move state_file: str, move url: str, limits: Limits) -> Engine fails { Failure } {
+    let tools = tool_catalogue(models.rubrics, limits)?
     Engine {
-        models: std.sync.Mutex.new(move models), state_file, url, limits,
+        live: std.sync.Mutex.new(Live.new(move models, move tools)), state_file, url, limits,
         capacity: std.sync.Semaphore.new(limits.queue_capacity),
         slot: std.sync.Semaphore.new(limits.max_concurrency)
     }
 }
 
-fn Engine.close(move e: Engine) { let _ = e.models.into_inner() }
+fn Engine.close(move e: Engine) { e.live.into_inner().server.release() }
 
 fn Engine.list_models(e: Engine) -> ModelList {
-    e.models.with { mut models => ModelList { models: models.ids.clone() } }
+    e.live.with { mut live => ModelList { models: live.models.ids.clone() } }
 }
 
 fn Engine.list_rubrics(e: Engine) -> RubricList {
-    e.models.with { mut models => RubricList { rubrics: catalogue(models.rubrics) } }
+    e.live.with { mut live => RubricList { rubrics: catalogue(live.models.rubrics) } }
 }
 
 fn Engine.health(e: Engine) -> Health {
@@ -171,7 +184,7 @@ priv fn infer(e: Engine, request: Prepared) -> Verdict needs { http.Client, std.
 }
 
 fn Engine.decide(e: Engine, move d: Decision) -> Verdict needs { http.Client, std.sys.Clock } fails { Failure } {
-    let request = e.models.with { mut models => models.prepare(move d, e.limits)? }
+    let request = e.live.with { mut live => live.models.prepare(move d, e.limits)? }
     infer(e, request)?
 }
 
@@ -179,8 +192,8 @@ fn Engine.batch(e: Engine, move items: Vec<Decision>) -> Batch needs { http.Clie
     if items.is_empty() || items.len() > e.limits.max_batch_size { fail invalid() }
     // Resolve the whole batch before issuing any model calls.
     let requests = Vec.new<Prepared>()
-    e.models.with { mut models =>
-        for d in move items { requests.push(models.prepare(move d, e.limits)?) }
+    e.live.with { mut live =>
+        for d in move items { requests.push(live.models.prepare(move d, e.limits)?) }
     }
     let results = Vec.new<Verdict>()
     for request in requests { results.push(infer(e, request)?) }

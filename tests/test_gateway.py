@@ -16,6 +16,7 @@ REQUEST = {"state": "Please refund my last payment", "rubric": "support@1"}
 WRITE_TOOLS = {
     "create_rubric",
     "edit_rubric",
+    "set_rubric_tool",
     "delete_rubric",
     "add_model",
     "remove_model",
@@ -74,7 +75,7 @@ async def test_handshake_and_rest_parity(url, backend):
         streamable_http_client(url + "/mcp", http_client=c) as streams,
         ClientSession(streams[0], streams[1], read_timeout_seconds=5) as session,
     ):
-        await session.initialize()
+        assert (await session.initialize()).server_info.name == "decision_mcp"
         tools = await session.list_tools()
         assert {tool.name for tool in tools.tools} == EXPECTED_TOOLS
 
@@ -331,7 +332,11 @@ async def test_manage_rubrics_and_models(start, backend, tmp_path):
         httpx.AsyncClient(base_url=url, trust_env=False) as c,
     ):
         assert await managed(client, "get_rubric", rubric="support@1") == original
-        assert await managed(client, "create_rubric", **new) == {**new, "threshold": 0.5}
+        assert await managed(client, "create_rubric", **new) == {
+            **new,
+            "threshold": 0.5,
+            "expose_as_tool": True,
+        }
         edited = await managed(
             client, "edit_rubric", rubric="support@1", version=2, threshold=0, questions=QUESTIONS
         )
@@ -400,6 +405,12 @@ async def test_management_rejections_leave_state_intact(start, tmp_path, backend
 async def test_management_write_failure(start, tmp_path):
     url = start(STATE_FILE=tmp_path / "missing" / "gateway.state")
     async with Client(url + "/mcp") as client:
+        assert (
+            await client.call_tool(
+                "set_rubric_tool", {"rubric": "support@1", "expose_as_tool": True}
+            )
+        ).is_error
+        assert {t.name for t in (await client.list_tools()).tools} == EXPECTED_TOOLS
         assert (await client.call_tool("add_model", {"model": "new"})).is_error
         assert (await client.call_tool("delete_rubric", {"rubric": "support@1"})).is_error
         assert await managed(client, "list_models") == {"models": ["local", "alternate"]}
@@ -460,3 +471,137 @@ async def test_management_boundaries(start, tmp_path):
             t.input_schema for t in (await client.list_tools()).tools if t.name == "get_rubric"
         )
         assert schema["properties"]["rubric"]["maxLength"] >= len(key)
+
+
+async def test_rubric_to_tool(start, backend, tmp_path):
+    url = start(RUBRICS=tmp_path, MAX_TEXT_LENGTH=80)
+    new = {"name": "review", "version": 1, "description": "Review this PR", "questions": QUESTIONS}
+    async with Client(url + "/mcp") as client:
+        before = {t.name: t for t in (await client.list_tools()).tools}
+        option = before["create_rubric"].input_schema["properties"]["expose_as_tool"]
+        assert option["type"] == "boolean" and option["default"] is True
+        await managed(client, "create_rubric", **new, threshold=0.8)
+        tools = {t.name: t for t in (await client.list_tools()).tools}
+        assert set(tools) == EXPECTED_TOOLS | {"review"}
+        review = tools["review"]
+        assert review.description == new["description"]
+        assert review.annotations.read_only_hint and not review.annotations.destructive_hint
+        assert review.input_schema["required"] == ["state"]
+        assert review.input_schema["additionalProperties"] is False
+        props = review.input_schema["properties"]
+        assert set(props) == {"state", "model", "threshold"}
+        assert props["state"] == before["classify"].input_schema["properties"]["state"]
+        assert (await managed(client, "list_rubrics"))["rubrics"][0]["tool"] == "review"
+        for args in [
+            {},
+            {"state": "x" * 81},
+            {"state": "x", "rubric": "review@1"},
+            {"state": "x", "questions": QUESTIONS},
+            {"state": "x", "model": "missing"},
+            {"state": "x", "threshold": 2},
+        ]:
+            assert (await client.call_tool("review", args)).is_error
+        assert not backend.calls
+        assert (await managed(client, "review", state="test"))["threshold"] == 0.8
+        args = {"state": {"diff": "example"}, "threshold": 0, "model": "alternate"}
+        direct = await managed(client, "review", **args)
+        assert direct == await managed(client, "classify", rubric="review@1", **args)
+        assert direct["selected"] == ["billing"] and direct["model"] == "alternate"
+        assert backend.calls[-1][2] == backend.calls[-2][2]
+
+
+async def test_switch_rubric_tool_and_restore(start, tmp_path):
+    url = start(RUBRICS=tmp_path)
+    new = {"name": "review", "version": 1, "description": "Review", "questions": QUESTIONS}
+    async with Client(url + "/mcp") as client:
+        await managed(client, "create_rubric", **new, expose_as_tool=False)
+        assert {t.name for t in (await client.list_tools()).tools} == EXPECTED_TOOLS
+        await managed(client, "set_rubric_tool", rubric="review@1", expose_as_tool=True)
+        await managed(client, "edit_rubric", rubric="review@1", version=2, description="New")
+        assert (await managed(client, "review", state="x"))["rubric"] == "review@2"
+        assert (await managed(client, "get_rubric", rubric="review@1"))["expose_as_tool"] is False
+        await managed(client, "edit_rubric", rubric="review@2", version=3, expose_as_tool=False)
+        assert (await managed(client, "review", state="x"))["rubric"] == "review@2"
+        await managed(client, "set_rubric_tool", rubric="review@1", expose_as_tool=True)
+
+    url = start(RUBRICS=tmp_path)
+    async with Client(url + "/mcp") as client, httpx.AsyncClient(base_url=url) as c:
+        assert (await managed(client, "review", state="x"))["rubric"] == "review@1"
+        summaries = (await c.get("/v1/rubrics")).json()["rubrics"]
+        assert [r["id"] for r in summaries if "tool" in r] == ["review@1"]
+        await managed(client, "set_rubric_tool", rubric="review@1", expose_as_tool=False)
+        assert {t.name for t in (await client.list_tools()).tools} == EXPECTED_TOOLS
+        msg = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "review", "arguments": {"state": "x"}},
+        }
+        assert (await c.post("/mcp", json=msg)).json()["error"]["code"] == -32602
+        assert (await managed(client, "classify", rubric="review@1", state="x"))[
+            "rubric"
+        ] == "review@1"
+        await managed(client, "set_rubric_tool", rubric="review@2", expose_as_tool=True)
+        await managed(client, "delete_rubric", rubric="review@2")
+        assert {t.name for t in (await client.list_tools()).tools} == EXPECTED_TOOLS
+
+
+async def test_file_rubric_tool_and_rejected_changes(start, tmp_path, backend):
+    seed = tmp_path / "seed.json"
+    rubric = {"name": "review", "version": 1, "description": "Review", "questions": QUESTIONS}
+    seed.write_text(json.dumps({**rubric, "expose_as_tool": True}))
+    state = tmp_path / ".decision-mcp.state"
+    async with Client(start(RUBRICS=tmp_path) + "/mcp") as client:
+        assert "review" in {t.name for t in (await client.list_tools()).tools}
+        await managed(client, "set_rubric_tool", rubric="review@1", expose_as_tool=False)
+        saved = state.read_bytes()
+        assert json.loads(saved)["rubrics"] == {}
+        assert json.loads(seed.read_text())["expose_as_tool"] is True
+        for tool, args in [
+            ("create_rubric", {**rubric, "name": "status"}),
+            ("create_rubric", {**rubric, "name": "bad", "expose_as_tool": None}),
+            ("edit_rubric", {"rubric": "review@1", "version": 2, "expose_as_tool": None}),
+            ("set_rubric_tool", {"rubric": "missing@1", "expose_as_tool": True}),
+            ("set_rubric_tool", {"rubric": "review@1", "expose_as_tool": "yes"}),
+            ("set_rubric_tool", {"rubric": "review@1"}),
+        ]:
+            assert (await client.call_tool(tool, args)).is_error, (tool, args)
+        assert state.read_bytes() == saved
+        assert not backend.calls
+    async with Client(start(RUBRICS=tmp_path) + "/mcp") as client:
+        assert {t.name for t in (await client.list_tools()).tools} == EXPECTED_TOOLS
+        await managed(client, "create_rubric", **{**rubric, "name": "status"}, expose_as_tool=False)
+        assert (
+            await client.call_tool(
+                "set_rubric_tool", {"rubric": "status@1", "expose_as_tool": True}
+            )
+        ).is_error
+        assert (await managed(client, "status"))["status"] == "ok"
+
+
+async def test_rubric_tool_switch_during_inference(start, tmp_path, backend):
+    url = start(STATE_FILE=tmp_path / "gateway.state")
+    async with Client(url + "/mcp") as client:
+        await managed(client, "set_rubric_tool", rubric="support@1", expose_as_tool=True)
+        backend.gate.clear()
+        pending = asyncio.create_task(managed(client, "support", state="test"))
+        try:
+            async with asyncio.timeout(3):
+                while not backend.calls:
+                    await asyncio.sleep(0.01)
+                await managed(
+                    client,
+                    "edit_rubric",
+                    rubric="support@1",
+                    version=2,
+                    description="Updated",
+                    threshold=0.9,
+                )
+                tools = (await client.list_tools()).tools
+                assert [t.description for t in tools if t.name == "support"] == ["Updated"]
+        finally:
+            backend.gate.set()
+            first = await pending
+        assert first["rubric"] == "support@1" and first["selected"] == ["billing"]
+        second = await managed(client, "support", state="test")
+        assert second["rubric"] == "support@2" and second["selected"] == []

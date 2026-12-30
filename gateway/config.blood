@@ -168,6 +168,8 @@ priv fn configure(args: Cli) -> Config needs { std.sys.Fs } fails { StartupError
     }
     Config {
         addr, port, access: Access { hosts, token: load_token(args.token_file)?, login: args.tailscale_user.clone() },
-        engine: Engine.new(move models, move state_file, "http://127.0.0.1:$backend/v1/systemone", limits)
+        engine: try {
+            Engine.new(move models, move state_file, "http://127.0.0.1:$backend/v1/systemone", limits)?
+        } catch { err => fail problem(err.message) }
     }
 }
