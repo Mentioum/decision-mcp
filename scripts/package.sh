@@ -21,7 +21,7 @@ mkdir -p "$dest/docs" "$dest/examples" "$dest/licenses/blood"
 # The model runs out of process. Keep the gateway usable on older CPUs.
 BLOOD_CPU=generic blood build --frozen --release decision.main -o "$dest/$exe"
 install -m 644 LICENSE README.md INSTALL.md CHANGELOG.md "$dest/"
-install -m 644 docs/banner.png docs/reference.md "$dest/docs/"
+install -m 644 docs/banner.png docs/rubric-to-tool.png docs/reference.md "$dest/docs/"
 install -m 644 examples/support-v1.json examples/decision-mcp.service "$dest/examples/"
 install -m 644 "$toolchain/LICENSE" "$toolchain/THIRD-PARTY-NOTICES.md" \
     "$toolchain/UNICODE-LICENSE.txt" "$dest/licenses/blood/"

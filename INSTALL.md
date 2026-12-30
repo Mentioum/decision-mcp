@@ -8,14 +8,14 @@ Start with the [3-step setup in README.md](README.md). This page covers download
 
 Only the host running `llama-server` needs a download. Other machines [connect with the URL](README.md#3-connect-your-agents).
 
-| Host | v0.3.0 archive | Requirements |
+| Host | v0.4.0 archive | Requirements |
 | --- | --- | --- |
-| Linux x86-64 | [tar.gz](https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/decision-mcp-linux-x86_64.tar.gz) | glibc 2.34+, no AVX2 requirement |
-| Linux ARM64 | [tar.gz](https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/decision-mcp-linux-arm64.tar.gz) | glibc 2.34+ |
-| Mac with Apple Silicon | [tar.gz](https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/decision-mcp-macos-arm64.tar.gz) | macOS 15 or later |
-| Windows x64 preview | [ZIP](https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/decision-mcp-windows-x86_64.zip) | Windows 10 or 11, [Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+| Linux x86-64 | [tar.gz](https://github.com/Mentioum/decision-mcp/releases/download/v0.4.0/decision-mcp-linux-x86_64.tar.gz) | glibc 2.34+, no AVX2 requirement |
+| Linux ARM64 | [tar.gz](https://github.com/Mentioum/decision-mcp/releases/download/v0.4.0/decision-mcp-linux-arm64.tar.gz) | glibc 2.34+ |
+| Mac with Apple Silicon | [tar.gz](https://github.com/Mentioum/decision-mcp/releases/download/v0.4.0/decision-mcp-macos-arm64.tar.gz) | macOS 15 or later |
+| Windows x64 preview | [ZIP](https://github.com/Mentioum/decision-mcp/releases/download/v0.4.0/decision-mcp-windows-x86_64.zip) | Windows 10 or 11, [Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
 
-The [shell installer](https://github.com/Mentioum/decision-mcp/blob/v0.3.0/scripts/install.sh) and [PowerShell installer](https://github.com/Mentioum/decision-mcp/blob/v0.3.0/scripts/install.ps1) check SHA-256 before extraction. They leave PATH, existing installations and services alone. To install by hand, compare the archive's hash with [SHA256SUMS](https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/SHA256SUMS) using `sha256sum` on Linux, `shasum -a 256` on macOS or `Get-FileHash` on Windows. Extract it and open a terminal in the directory with the executable and `examples`.
+The [shell installer](https://github.com/Mentioum/decision-mcp/blob/v0.4.0/scripts/install.sh) and [PowerShell installer](https://github.com/Mentioum/decision-mcp/blob/v0.4.0/scripts/install.ps1) check SHA-256 before extraction. They leave PATH, existing installations and services alone. To install by hand, compare the archive's hash with [SHA256SUMS](https://github.com/Mentioum/decision-mcp/releases/download/v0.4.0/SHA256SUMS) using `sha256sum` on Linux, `shasum -a 256` on macOS or `Get-FileHash` on Windows. Extract it and open a terminal in the directory with the executable and `examples`.
 
 The macOS binary has an ad hoc signature and is not Apple-notarized. The Windows preview is unsigned. If your device requires a trusted publisher, [build locally](#build-from-source).
 
@@ -24,9 +24,9 @@ The macOS binary has an ad hoc signature and is not Apple-notarized. The Windows
 In a new folder, use Windows PowerShell 5.1 or PowerShell 7 to download and run the installer.
 
 ```powershell
-Invoke-WebRequest -UseBasicParsing https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/install.ps1 -OutFile install.ps1
+Invoke-WebRequest -UseBasicParsing https://github.com/Mentioum/decision-mcp/releases/download/v0.4.0/install.ps1 -OutFile install.ps1
 .\install.ps1
-Set-Location .\decision-mcp-0.3.0
+Set-Location .\decision-mcp-0.4.0
 ```
 
 If your execution policy blocks scripts, use the ZIP above. [Start Decision MCP](README.md#windows-x64-preview) from the extracted directory. If `VCRUNTIME140.dll` is missing, install the Visual C++ runtime linked in the table.
@@ -36,7 +36,7 @@ If your execution policy blocks scripts, use the ZIP above. [Start Decision MCP]
 Install [Blood 0.0.26](https://github.com/anomalyco/blood/blob/v0.0.26/README.md#get-started), Git and Clang 16+. On macOS use Xcode Command Line Tools. On Windows follow [Blood's Windows prerequisites](https://github.com/anomalyco/blood/blob/v0.0.26/docs/windows-bootstrap.md#what-you-need) and use `-o ./decision-mcp.exe` on the last line.
 
 ```sh
-git clone --depth 1 --branch v0.3.0 https://github.com/Mentioum/decision-mcp.git
+git clone --depth 1 --branch v0.4.0 https://github.com/Mentioum/decision-mcp.git
 cd decision-mcp
 blood pkg fetch
 blood build --frozen --release decision.main -o ./decision-mcp

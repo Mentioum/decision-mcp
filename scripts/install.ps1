@@ -2,7 +2,7 @@
 # Install the Windows x64 preview in a new directory without changing PATH.
 & {
     $ErrorActionPreference = 'Stop'
-    $version = '0.3.0'
+    $version = '0.4.0'
     $release = "https://github.com/Mentioum/decision-mcp/releases/download/v$version"
     $dest = Join-Path $PWD "decision-mcp-$version"
     $name = 'decision-mcp-windows-x86_64'

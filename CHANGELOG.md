@@ -1,12 +1,14 @@
 # Decision MCP changelog
 
-## Unreleased
+## [0.4.0](https://github.com/Mentioum/decision-mcp/releases/tag/v0.4.0) · 30 December 2026
 
-### [Rubric to tool](docs/reference.md#rubric-to-tool)
+### [Rubric to tool](docs/reference.md#rubric-to-tool) ([#5](https://github.com/Mentioum/decision-mcp/pull/5))
 
 - `create_rubric` now exposes a read-only MCP tool under the rubric name by default. Pass `expose_as_tool: false` to opt out, including when the name matches a built-in tool.
 - Use `set_rubric_tool` to show, hide or switch the active version without restarting. Existing rubrics and files without the setting keep their previous behaviour.
 - The server now identifies itself as `decision_mcp` during MCP discovery. Client aliases and the `/mcp` URL stay the same.
+
+[Try the one-prompt spam checker](README.md#turn-a-rubric-into-an-mcp-tool) · [Full diff](https://github.com/Mentioum/decision-mcp/compare/v0.3.0...v0.4.0)
 
 ## [0.3.0](https://github.com/Mentioum/decision-mcp/releases/tag/v0.3.0) · 30 December 2026
 

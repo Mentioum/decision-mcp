@@ -21,7 +21,7 @@ Decision models take a state (text or JSON) and typed questions (`noul` yes/no, 
 - **Guardrails & checks** — testing yes/no conditions (secrets/PII, risky actions, policy checks) with configurable thresholds.
 - **Scoring & prioritization** — rating urgency, quality, relevance, or severity on an ordered scale.
 - **Consistent rubrics** — saving rules as versioned JSON rubrics so every agent applies the exact same criteria privately on your hardware.
-- **[Rubric to tool](docs/reference.md#rubric-to-tool)** (unreleased) — ask an agent to create a spam checker once. Any connected agent can then call `check_email_spam` to assess seven signals in one pass, including whether the email looks legitimate.
+- **[Rubric to tool](#turn-a-rubric-into-an-mcp-tool)** — ask an agent to create a spam checker once. Any connected agent can then call `check_email_spam` to assess seven signals in one pass, including whether the email looks legitimate.
 
 > **Don't know how to do a step on your machine?**
 > Just ask your coding agent something specific—for example: *"Check my RAM and GPU, pick a Clef 2 quant, and run it with llama.cpp"*, *"Run Decision MCP at login on my Tailscale IP"*, or *"Connect this client to `http://<tailscale-ip>:8188/mcp`."*
@@ -55,26 +55,26 @@ Swap `Q4_K_M` for `Q8_0` if you want the larger quant. If you want GPU tuning, l
 
 ## 2. Run Decision MCP
 
-Install [Decision MCP v0.3.0](https://github.com/Mentioum/decision-mcp/releases/tag/v0.3.0) on the **same machine as `llama-server`**. No Blood compiler, Python or admin access is needed. The installers verify the download and create `decision-mcp-0.3.0` in the current directory.
+Install [Decision MCP v0.4.0](https://github.com/Mentioum/decision-mcp/releases/tag/v0.4.0) on the **same machine as `llama-server`**. No Blood compiler, Python or admin access is needed. The installers verify the download and create `decision-mcp-0.4.0` in the current directory.
 
 ### Linux and macOS
 
 One command picks the right build for Linux x86-64, Linux ARM64 or Apple Silicon.
 
 ```sh
-curl -fsSL https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/install.sh | sh
+curl -fsSL https://github.com/Mentioum/decision-mcp/releases/download/v0.4.0/install.sh | sh
 ```
 
 Start the gateway on your **[Tailscale](https://tailscale.com)** IP so your other devices can reach it privately.
 
 ```sh
-cd decision-mcp-0.3.0
+cd decision-mcp-0.4.0
 ./decision-mcp --bind "$(tailscale ip -4)" --rubrics examples
 ```
 
 ### Windows x64 preview
 
-Download the [Windows ZIP](https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/decision-mcp-windows-x86_64.zip) and choose **Extract All**, or use the [PowerShell installer](INSTALL.md#windows-x64-preview). Open PowerShell in the folder containing `decision-mcp.exe`.
+Download the [Windows ZIP](https://github.com/Mentioum/decision-mcp/releases/download/v0.4.0/decision-mcp-windows-x86_64.zip) and choose **Extract All**, or use the [PowerShell installer](INSTALL.md#windows-x64-preview). Open PowerShell in the folder containing `decision-mcp.exe`.
 
 ```powershell
 .\decision-mcp.exe --bind (tailscale ip -4) --rubrics examples
@@ -138,11 +138,23 @@ Start a new session and ask your agent to call **`status`** on `decisions` (chec
 
 ---
 
+## Turn a rubric into an MCP tool
+
+![Decision MCP 0.4.0. One prompt. A new MCP tool. Seven email checks become check_email_spam.](docs/rubric-to-tool.png)
+
+A rubric is a set of questions your agent can reuse. Once your agent is connected to Decision MCP, paste this prompt to create a spam checker and publish it in one call.
+
+> Use Decision MCP’s `create_rubric` to create `check_email_spam` version 1. Describe it as “Check an email for spam and phishing using the sender, subject, body and subscription history.” Set `expose_as_tool` to true and the threshold to 0.85. Write one yes/no (`noul`) question for each signal — spam, phishing, scam, advertising, automation, manipulation and legitimate. Distinguish requested newsletters from unwanted promotions.
+
+Any connected agent can now call `check_email_spam` with the email in `state`. All seven scores come back in one pass. If the tool list is cached, refresh it or reconnect.
+
+[See the exact questions, example email and result](docs/reference.md#rubric-to-tool)
+
 ## More documentation
 
 - [Changelog](CHANGELOG.md) — release history and upgrade notes.
 - [Extra setup & troubleshooting (`INSTALL.md`)](INSTALL.md) — building from source, running at login, Tailscale Serve HTTPS, and common fixes.
 - [Tools, REST API & config (`docs/reference.md`)](docs/reference.md) — MCP tools, live rubric and model management, flags, and optional bearer-token / Tailscale user auth.
-- [`pkg/mcp.http`](https://github.com/Mentioum/decision-mcp/tree/v0.3.0/pkg/mcp.http) — the Blood Streamable HTTP MCP package used by this repo.
+- [`pkg/mcp.http`](https://github.com/Mentioum/decision-mcp/tree/v0.4.0/pkg/mcp.http) — the Blood Streamable HTTP MCP package used by this repo.
 
 [MIT License](LICENSE) · Clef 2 weights are Apache 2.0.

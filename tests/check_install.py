@@ -53,6 +53,7 @@ def check_install():
                     "CHANGELOG.md",
                     "LICENSE",
                     "docs/banner.png",
+                    "docs/rubric-to-tool.png",
                     "docs/reference.md",
                     "examples/support-v1.json",
                     "examples/decision-mcp.service",
