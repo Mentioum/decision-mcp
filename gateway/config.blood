@@ -105,8 +105,7 @@ priv fn configure(args: Cli) -> Config needs { std.sys.Fs } fails { StartupError
     if args.tailscale_user is .Some(login) && (addr != http.LOOPBACK || login.is_empty()) {
         fail problem("Use a nonempty Tailscale login only behind a loopback proxy")
     }
-    let ids = args.models.split(",")
-    if !valid_models(ids) { fail problem("Invalid or duplicate DECISION_MODELS entry") }
+    let ids = model_ids(args.models.split(","))?
     let state_file = args.state_file.clone() ?? std.path.join(args.rubrics ?? ".", ".decision-mcp.state")
     if state_file.is_empty() { fail problem("DECISION_STATE_FILE needs a file path") }
     let rubrics = match args.rubrics {

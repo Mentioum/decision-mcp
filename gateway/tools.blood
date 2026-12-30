@@ -133,7 +133,7 @@ priv fn tool_server() -> mcp.http.Server fails { std.json.Bad, mcp.http.BadCatal
     let name = r#"{"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$"}"#
     let state = r#"{"anyOf":[{"type":"string","minLength":1,"maxLength":16000},{"type":"object","minProperties":1},{"type":"array","minItems":1}]}"#
     let threshold = r#"{"type":"number","minimum":0,"maximum":1}"#
-    let rubric = r#"{"type":"string","description":"Installed name@version","maxLength":110}"#
+    let rubric = r#"{"type":"string","description":"Installed name@version","maxLength":117}"#
     let questions = """
         {
             "type":"object", "minProperties":1, "maxProperties":128, "propertyNames":$name,

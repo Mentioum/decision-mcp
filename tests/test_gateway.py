@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import secrets
 import subprocess
 import tomllib
@@ -367,11 +368,17 @@ async def test_management_rejections_leave_state_intact(start, tmp_path, backend
         old = await managed(client, "get_rubric", rubric="support@1")
         await managed(client, "remove_model", model="alternate")
         saved = state.read_bytes()
+        if os.name == "posix":
+            assert state.stat().st_mode & 0o077 == 0
         for name, args in [
             ("create_rubric", old),
             ("create_rubric", {**old, "version": 0}),
             ("create_rubric", {**old, "name": "../bad"}),
             ("create_rubric", {**old, "version": 2, "questions": {}}),
+            *(
+                ("edit_rubric", {"rubric": "support@1", "version": 2, key: None})
+                for key in ("threshold", "description", "questions")
+            ),
             ("edit_rubric", {"rubric": "support@1", "version": 1, "threshold": 0}),
             ("edit_rubric", {"rubric": "support@1", "version": 2, "threshold": -1}),
             ("edit_rubric", {"rubric": "support@1", "version": 2, "questions": {"x": {}}}),
@@ -427,3 +434,29 @@ async def test_concurrent_management_and_batch_snapshot(start, tmp_path, backend
         assert models[0] == "alternate" and set(models[1:]) == {"local", "m0", "m1", "m2", "m3"}
         saved = json.loads((tmp_path / ".decision-mcp.state").read_bytes())
         assert saved["models"] == models and saved["rubrics"] == {"support@1": None}
+
+
+async def test_management_boundaries(start, tmp_path):
+    deep = "x"
+    for _ in range(124):
+        deep = {"x": deep}
+    rubric = {
+        "name": "deep",
+        "version": 1,
+        "description": "Deep instructions",
+        "questions": {"q": {"type": "noul", "instructions": deep}},
+    }
+    (tmp_path / "deep.json").write_text(json.dumps(rubric))
+    url = start(RUBRICS=tmp_path, MODELS="local,alternate,local")
+    async with Client(url + "/mcp") as client:
+        assert await managed(client, "list_models") == {"models": ["local", "alternate"]}
+        result = await client.call_tool("edit_rubric", {"rubric": "deep@1", "version": 2})
+        assert result.is_error and not (tmp_path / ".decision-mcp.state").exists()
+        args = {**rubric, "name": "r" * 96, "version": 2**64 - 1, "questions": QUESTIONS}
+        published = await managed(client, "create_rubric", **args)
+        key = f"{args['name']}@{args['version']}"
+        assert await managed(client, "get_rubric", rubric=key) == published
+        schema = next(
+            t.input_schema for t in (await client.list_tools()).tools if t.name == "get_rubric"
+        )
+        assert schema["properties"]["rubric"]["maxLength"] >= len(key)
