@@ -17,8 +17,8 @@ priv fn valid_name(s: str) -> bool {
     true
 }
 
-priv fn valid_text(text: str) -> bool {
-    !text.is_empty() && std.text.char_count(text) <= 16_000
+priv fn valid_text(text: str, limits: Limits) -> bool {
+    !text.is_empty() && std.text.char_count(text) <= limits.max_text_length
 }
 
 priv fn probability(n: f64) -> bool { n >= 0.0 && n <= 1.0 }
@@ -33,8 +33,8 @@ struct Question {
     criteria: Option<std.json.Value> = .None
 }
 
-priv fn valid_question(q: Question) -> bool {
-    if !q.instructions.is_object() && !(q.instructions is .Str(text) && valid_text(text)) { return false }
+priv fn valid_question(q: Question, limits: Limits) -> bool {
+    if !q.instructions.is_object() && !(q.instructions is .Str(text) && valid_text(text, limits)) { return false }
     let .Some(criteria) = q.criteria else { return q.kind == "noul" }
     match criteria {
         .Object { keys, values } => {
@@ -48,14 +48,14 @@ priv fn valid_question(q: Question) -> bool {
             for i in 0..keys.len() {
                 let key = keys.get(i)
                 if !valid_name(key) || !seen.insert(key.clone()) { return false }
-                if !(values.get(i) is .Str(label) && valid_text(label)) { return false }
+                if !(values.get(i) is .Str(label) && valid_text(label, limits)) { return false }
             }
             true
         }
         .List(items) => {
             if q.kind != "score" || items.len() < 2 || items.len() > 10 { return false }
             for i in 0..items.len() {
-                if !(items.get(i) is .Str(label) && valid_text(label)) { return false }
+                if !(items.get(i) is .Str(label) && valid_text(label, limits)) { return false }
             }
             true
         }
@@ -63,11 +63,11 @@ priv fn valid_question(q: Question) -> bool {
     }
 }
 
-priv fn validate_questions(questions: Map<str, Question>) fails { Failure } {
-    if questions.is_empty() || questions.len() > 128 { fail invalid() }
+priv fn validate_questions(questions: Map<str, Question>, limits: Limits) fails { Failure } {
+    if questions.is_empty() || questions.len() > limits.max_questions { fail invalid() }
     for name in questions.keys_view() {
         let .Some(q) = questions.get_view(name) else { fail invalid() }
-        if !valid_name(name) || !valid_question(q) { fail invalid() }
+        if !valid_name(name) || !valid_question(q, limits) { fail invalid() }
     }
 }
 
@@ -125,10 +125,10 @@ struct Models {
     changes: Changes = Changes {}
 }
 
-fn Models.prepare(models: Models, move d: Decision) -> Prepared fails { Failure } {
+fn Models.prepare(models: Models, move d: Decision, limits: Limits) -> Prepared fails { Failure } {
     let Decision { state, questions, rubric, threshold, model } = move d
     match state {
-        .Str(text) if valid_text(text) => ()
+        .Str(text) if valid_text(text, limits) => ()
         .List(_) | .Object { .. } if state.len() > 0 => ()
         _ => fail invalid()
     }
@@ -138,7 +138,7 @@ fn Models.prepare(models: Models, move d: Decision) -> Prepared fails { Failure 
     let default_threshold = 0.5
     let qs = match move questions {
         .Some(qs) if rubric.is_none() => {
-            validate_questions(qs)?
+            validate_questions(qs, limits)?
             qs
         }
         .None => {

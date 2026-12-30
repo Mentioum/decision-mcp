@@ -1,6 +1,5 @@
 namespace decision
 
-priv const LIMIT: u64 = 1_048_576
 priv const MCP: u32 = 1
 priv const DECIDE: u32 = 2
 priv const BATCH: u32 = 3
@@ -55,7 +54,7 @@ priv layer Routes(access: Access, engine: Engine): http.Exchange {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if http.unmatched_response(req) is .Some(response) { return .Reply(response) }
         match meta.route_id {
-            HEALTH => .Reply(http.Response.json(200, Health { pending: engine.pending() }))
+            HEALTH => .Reply(http.Response.json(200, engine.health()))
             MODELS => .Reply(http.Response.json(200, engine.list_models()))
             RUBRICS => .Reply(http.Response.json(200, engine.list_rubrics()))
             _ => .Reply(http.Response.status(503))

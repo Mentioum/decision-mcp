@@ -104,16 +104,22 @@ priv fn verdict(request: Prepared, data: [u8]) -> Verdict fails { Failure } {
     }
 }
 
-priv const CAPACITY: u64 = 4
-
 struct Engine {
     models: std.sync.Mutex<Models>
     state_file: str
     writer: std.sync.Semaphore = std.sync.Semaphore.new(1)
     url: str
-    timeout_ms: u64
-    capacity: std.sync.Semaphore = std.sync.Semaphore.new(CAPACITY)
-    slot: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    limits: Limits
+    capacity: std.sync.Semaphore
+    slot: std.sync.Semaphore
+}
+
+fn Engine.new(move models: Models, move state_file: str, move url: str, limits: Limits) -> Engine {
+    Engine {
+        models: std.sync.Mutex.new(move models), state_file, url, limits,
+        capacity: std.sync.Semaphore.new(limits.queue_capacity),
+        slot: std.sync.Semaphore.new(limits.max_concurrency)
+    }
 }
 
 fn Engine.close(move e: Engine) { let _ = e.models.into_inner() }
@@ -126,20 +132,26 @@ fn Engine.list_rubrics(e: Engine) -> RubricList {
     e.models.with { mut models => RubricList { rubrics: catalogue(models.rubrics) } }
 }
 
-fn Engine.pending(e: Engine) -> u64 { CAPACITY - e.capacity.available_permits() }
+fn Engine.health(e: Engine) -> Health {
+    let available = e.capacity.available_permits()
+    let pending = e.limits.queue_capacity - available
+    // A new decision may have started between the two semaphore reads.
+    let running = std.num.min(pending, e.limits.max_concurrency - e.slot.available_permits())
+    Health { limits: e.limits, pending, running, waiting: pending - running, available }
+}
 
-/// One budget covers waiting for the single inference slot and the upstream
+/// One budget covers waiting for an inference slot and the upstream
 /// exchange. ClientFetch does one hop on a fresh connection per decision.
 priv fn infer(e: Engine, request: Prepared) -> Verdict needs { http.Client, std.sys.Clock } fails { Failure } {
     if !e.capacity.try_acquire_one() { fail Failure { status: 503, message: "Local queue is full" } }
     defer e.capacity.release(1)
     let start = std.sys.Clock.now()
-    if !e.slot.acquire_timeout(1, std.time.millis(e.timeout_ms.to_i64())) { fail timeout() }
+    if !e.slot.acquire_timeout(1, std.time.millis(e.limits.timeout_ms.to_i64())) { fail timeout() }
     defer e.slot.release(1)
     let post = http.ClientRequest.post(e.url).with_json(request.payload)
     let elapsed = (std.sys.Clock.now() - start) / 1_000_000
-    if elapsed >= e.timeout_ms { fail timeout() }
-    let left = e.timeout_ms - elapsed
+    if elapsed >= e.limits.timeout_ms { fail timeout() }
+    let left = e.limits.timeout_ms - elapsed
     let req = post.with_timeout(http.ClientTimeout {
         connect_ms: left, headers_ms: left, idle_ms: left, total_ms: left
     })
@@ -159,16 +171,16 @@ priv fn infer(e: Engine, request: Prepared) -> Verdict needs { http.Client, std.
 }
 
 fn Engine.decide(e: Engine, move d: Decision) -> Verdict needs { http.Client, std.sys.Clock } fails { Failure } {
-    let request = e.models.with { mut models => models.prepare(move d)? }
+    let request = e.models.with { mut models => models.prepare(move d, e.limits)? }
     infer(e, request)?
 }
 
 fn Engine.batch(e: Engine, move items: Vec<Decision>) -> Batch needs { http.Client, std.sys.Clock } fails { Failure } {
-    if items.is_empty() || items.len() > 16 { fail invalid() }
+    if items.is_empty() || items.len() > e.limits.max_batch_size { fail invalid() }
     // Resolve the whole batch before issuing any model calls.
     let requests = Vec.new<Prepared>()
     e.models.with { mut models =>
-        for d in move items { requests.push(models.prepare(move d)?) }
+        for d in move items { requests.push(models.prepare(move d, e.limits)?) }
     }
     let results = Vec.new<Verdict>()
     for request in requests { results.push(infer(e, request)?) }

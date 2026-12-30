@@ -7,14 +7,24 @@ priv fn serve(cfg: Config, tools: mcp.http.Server)
 {
     let signals = std.sys.Signals.open([.Int, .Term]) ?? fail problem("Cannot watch shutdown signals")
     defer signals.close() ?? ()
-    // Leave workers free for MCP discovery while all four decision slots are in use.
+    // Each waiting decision holds a worker. Keep at least one free for MCP discovery.
+    let limits = cfg.engine.limits
+    let max_workers = http.WorkerPool.max_workers()
+    if limits.queue_capacity >= max_workers {
+        fail problem("DECISION_QUEUE_CAPACITY must be below $max_workers to reserve an HTTP worker for discovery")
+    }
+    let worker_count = std.num.min(limits.queue_capacity + 4, max_workers)
+    let max_body = limits.max_request_mib * MIB
     let pool = http.WorkerPool.new(http.WorkerConfig {
-        workers: std.num.min(8u64, http.WorkerPool.max_workers()),
-        offload: http.OffloadOptions { max_in_flight: 32 }
+        // Allow a full JSON-RPC reply plus HTTP headers even after lowering max_body.
+        max_response_bytes: mcp.http.MAX_PAYLOAD_BYTES + 4096,
+        workers: worker_count,
+        offload: http.OffloadOptions { max_in_flight: std.num.max(32u64, worker_count) }
     }) ?? fail problem("Cannot start HTTP workers")
     defer pool.release()
     let (server, handle) = http.BoundServer.bind(http.ServerConfig {
-        addr: cfg.addr, port: cfg.port, max_conns: 128, config: http.Config { max_body: LIMIT }
+        addr: cfg.addr, port: cfg.port, max_conns: std.num.max(128u64, worker_count + 32),
+        config: http.Config { max_body }
     }) ?? fail problem("Cannot bind DECISION_BIND and DECISION_PORT")
     defer handle.release()
     std.sys.Stdio.eprintln("Decision MCP $VERSION listening at http://${cfg.access.hosts[0]}/mcp")
@@ -52,7 +62,7 @@ pub fn main() -> u8 {
         try {
             let cfg = configure(args)?
             defer cfg.engine.close()
-            let tools = tool_server() ?? fail problem("Invalid MCP tool definitions")
+            let tools = tool_server(cfg.engine.limits) ?? fail problem("Invalid MCP tool definitions")
             serve(cfg, tools)?
             0
         } catch {

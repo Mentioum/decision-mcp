@@ -11,11 +11,19 @@ struct Changes {
 
 priv fn rejected_change(move message: str) -> Failure { Failure { status: 422, message } }
 
-priv fn validate_rubric(r: Rubric) -> str fails { Failure } {
-    if !valid_name(r.name) || r.version == 0 || !valid_text(r.description) || !probability(r.threshold) {
+priv fn validate_rubric(r: Rubric, limits: Limits) -> str fails { Failure } {
+    if !valid_name(r.name) || r.version == 0 || !probability(r.threshold) {
         fail rejected_change("Invalid rubric metadata")
     }
-    validate_questions(r.questions) ?? fail rejected_change("Invalid rubric questions")
+    if !valid_text(r.description, limits) {
+        fail rejected_change("Rubric description must contain 1 to ${limits.max_text_length} characters")
+    }
+    if r.questions.len() > limits.max_questions {
+        fail rejected_change("Rubric exceeds DECISION_MAX_QUESTIONS (${limits.max_questions})")
+    }
+    validate_questions(r.questions, limits) ?? fail rejected_change(
+        "Invalid rubric questions. Check the schema and DECISION_MAX_TEXT_LENGTH (${limits.max_text_length})."
+    )
     "${r.name}@${r.version}"
 }
 
@@ -40,9 +48,7 @@ priv fn restore(mut models: Models, path: str) needs { std.sys.Fs } fails { Star
     for id in saved.rubrics.keys_view() {
         let .Some(value) = saved.rubrics.get_view(id) else { fail problem("Invalid saved rubric") }
         if value is .Some(r) {
-            let key = validate_rubric(r) ?? fail problem("Invalid saved rubric")
-            if key != id { fail problem("Mismatched saved rubric ID") }
-            models.rubrics.insert(move key, r.clone())
+            models.rubrics.insert(id.clone(), r.clone())
         } else {
             let _ = models.rubrics.remove(id)
         }
@@ -72,7 +78,17 @@ priv fn lookup(models: Models, id: str) -> Rubric fails { Failure } {
     models.rubrics.get(id) ?? fail rejected_change("Unknown rubric version")
 }
 
-priv fn publish(mut models: Models, call: mcp.http.ToolCall) -> http.Response fails { Failure } {
+// A saved rubric may be larger than today's request limit. Check the actual
+// encoded response before committing a new version.
+priv fn rubric_reply(call: mcp.http.ToolCall, r: Rubric) -> http.Response fails { Failure } {
+    let reply = call.success(r)
+    if reply.body is .Bytes(bytes) && bytes.len() > mcp.http.MAX_PAYLOAD_BYTES {
+        fail rejected_change("Rubric exceeds the JSON-RPC response size limit")
+    }
+    reply
+}
+
+priv fn publish(mut models: Models, call: mcp.http.ToolCall, limits: Limits) -> http.Response fails { Failure } {
     let r = if call.name == "create_rubric" {
         call.decode<Rubric>() ?? fail rejected_change("Invalid rubric definition")
     } else {
@@ -89,9 +105,9 @@ priv fn publish(mut models: Models, call: mcp.http.ToolCall) -> http.Response fa
             questions: edit.questions ?? source.questions, threshold: edit.threshold ?? source.threshold
         }
     }
-    let id = validate_rubric(r)?
+    let id = validate_rubric(r, limits)?
     if models.rubrics.contains(id) { fail rejected_change("Duplicate rubric version") }
-    let response = call.success(r)
+    let response = rubric_reply(call, r)?
     models.changes.rubrics.insert(id.clone(), .Some(r.clone()))
     models.rubrics.insert(move id, move r)
     response
@@ -133,7 +149,7 @@ priv fn manage(e: Engine, call: mcp.http.ToolCall) -> http.Response
     defer e.writer.release(1)
     let next = e.models.with { mut models => models.clone() }
     let response = match call.name {
-        "create_rubric" | "edit_rubric" => publish(mut next, call)?
+        "create_rubric" | "edit_rubric" => publish(mut next, call, e.limits)?
         "delete_rubric" => {
             let arg = call.decode<RubricId>() ?? fail rejected_change("Supply a rubric ID")
             if next.rubrics.remove(arg.rubric).is_none() { fail rejected_change("Unknown rubric version") }
