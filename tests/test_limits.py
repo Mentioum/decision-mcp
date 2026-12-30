@@ -224,6 +224,16 @@ async def test_larger_limits_and_whole_body_boundary(start, backend):
         assert len(backend.calls) == 34
 
 
+async def test_large_rubric_reply_reaches_client(start, tmp_path):
+    url = start(RUBRICS=tmp_path, MAX_REQUEST_MIB=10)
+    # MCP returns both JSON and text, exceeding the default 16 MiB worker reply limit.
+    question = {**QUESTION, "instructions": {"context": "x" * (9 * 2**20)}}
+    args = {"name": "large", "version": 1, "description": "Test", "questions": {"q": question}}
+    async with httpx.AsyncClient(base_url=url, trust_env=False) as c:
+        result = await rpc(c, tool_call("create_rubric", **args))
+        assert result["structuredContent"]["questions"] == args["questions"]
+
+
 async def test_full_queue_keeps_discovery_responsive(start, backend):
     capacity = 36
     url = start(QUEUE_CAPACITY=capacity, MAX_CONCURRENCY=2)
