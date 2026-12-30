@@ -138,7 +138,7 @@ Start a new session and ask your agent to call **`status`** on `decisions` (chec
 ## More documentation
 
 - [Extra setup & troubleshooting (`INSTALL.md`)](INSTALL.md) — building from source, running at login, Tailscale Serve HTTPS, and common fixes.
-- [Tools, REST API & config (`docs/reference.md`)](docs/reference.md) — all 8 MCP tools, custom rubrics, flags, and optional bearer-token / Tailscale user auth.
+- [Tools, REST API & config (`docs/reference.md`)](docs/reference.md) — MCP tools, live rubric and model management, flags, and optional bearer-token / Tailscale user auth.
 - [`pkg/mcp.http`](https://github.com/Mentioum/decision-mcp/tree/v0.2.1/pkg/mcp.http) — the Blood Streamable HTTP MCP package used by this repo.
 
 [MIT License](LICENSE) · Clef 2 weights are Apache 2.0.

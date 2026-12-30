@@ -73,7 +73,11 @@ test "backend answers must match the requested names, type and usage" {
 }
 
 test "batch resolves every item before inference and returns successful items in order" {
-    let e = Engine { models: fixture_models()?, url: "http://127.0.0.1:8080/v1/systemone", timeout_ms: 5000 }
+    let e = Engine {
+        models: std.sync.Mutex.new(fixture_models()?), state_file: "",
+        url: "http://127.0.0.1:8080/v1/systemone", timeout_ms: 5000
+    }
+    defer e.close()
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         let bad = fixture_request()
         bad.model = .Some("missing")
@@ -91,7 +95,11 @@ test "batch resolves every item before inference and returns successful items in
 }
 
 test "queue overflow does not contact the model or consume a permit" {
-    let e = Engine { models: fixture_models()?, url: "http://127.0.0.1:8080/v1/systemone", timeout_ms: 5000 }
+    let e = Engine {
+        models: std.sync.Mutex.new(fixture_models()?), state_file: "",
+        url: "http://127.0.0.1:8080/v1/systemone", timeout_ms: 5000
+    }
+    defer e.close()
     provide { std.sys.Clock.Fixed, http.Client.Stub(.empty()) } {
         assert e.capacity.try_acquire(CAPACITY)
         assert (try e.decide(fixture_request())) is .Err(Failure { status: 503, .. })

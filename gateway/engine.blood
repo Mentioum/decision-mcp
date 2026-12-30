@@ -107,11 +107,23 @@ priv fn verdict(request: Prepared, data: [u8]) -> Verdict fails { Failure } {
 priv const CAPACITY: u64 = 4
 
 struct Engine {
-    models: Models
+    models: std.sync.Mutex<Models>
+    state_file: str
+    writer: std.sync.Semaphore = std.sync.Semaphore.new(1)
     url: str
     timeout_ms: u64
     capacity: std.sync.Semaphore = std.sync.Semaphore.new(CAPACITY)
     slot: std.sync.Semaphore = std.sync.Semaphore.new(1)
+}
+
+fn Engine.close(move e: Engine) { let _ = e.models.into_inner() }
+
+fn Engine.list_models(e: Engine) -> ModelList {
+    e.models.with { mut models => ModelList { models: models.ids.clone() } }
+}
+
+fn Engine.list_rubrics(e: Engine) -> RubricList {
+    e.models.with { mut models => RubricList { rubrics: catalogue(models.rubrics) } }
 }
 
 fn Engine.pending(e: Engine) -> u64 { CAPACITY - e.capacity.available_permits() }
@@ -147,14 +159,17 @@ priv fn infer(e: Engine, request: Prepared) -> Verdict needs { http.Client, std.
 }
 
 fn Engine.decide(e: Engine, move d: Decision) -> Verdict needs { http.Client, std.sys.Clock } fails { Failure } {
-    infer(e, e.models.prepare(move d)?)?
+    let request = e.models.with { mut models => models.prepare(move d)? }
+    infer(e, request)?
 }
 
 fn Engine.batch(e: Engine, move items: Vec<Decision>) -> Batch needs { http.Client, std.sys.Clock } fails { Failure } {
     if items.is_empty() || items.len() > 16 { fail invalid() }
     // Resolve the whole batch before issuing any model calls.
     let requests = Vec.new<Prepared>()
-    for d in move items { requests.push(e.models.prepare(move d)?) }
+    e.models.with { mut models =>
+        for d in move items { requests.push(models.prepare(move d)?) }
+    }
     let results = Vec.new<Verdict>()
     for request in requests { results.push(infer(e, request)?) }
     Batch { results }

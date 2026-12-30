@@ -56,8 +56,8 @@ priv layer Routes(access: Access, engine: Engine): http.Exchange {
         if http.unmatched_response(req) is .Some(response) { return .Reply(response) }
         match meta.route_id {
             HEALTH => .Reply(http.Response.json(200, Health { pending: engine.pending() }))
-            MODELS => .Reply(http.Response.json(200, ModelList { models: engine.models.ids.clone() }))
-            RUBRICS => .Reply(http.Response.json(200, RubricList { rubrics: catalogue(engine.models.rubrics) }))
+            MODELS => .Reply(http.Response.json(200, engine.list_models()))
+            RUBRICS => .Reply(http.Response.json(200, engine.list_rubrics()))
             _ => .Reply(http.Response.status(503))
         }
     }
@@ -79,7 +79,7 @@ priv fn rest(e: Engine, route: u32, body: [u8]) -> http.Response
 }
 
 priv layer Worker(engine: Engine, server: mcp.http.Server): http.WorkerHandler
-    needs { http.Client, std.sys.Clock }
+    needs { http.Client, std.sys.Clock, std.sys.Fs }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == MCP { return .Reply(mcp_request(server, engine, req)) }

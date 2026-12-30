@@ -1,0 +1,154 @@
+namespace decision
+
+// Only persist changes made through MCP. A null entry hides a file-backed
+// version without modifying the operator's files.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+struct Changes {
+    models: Option<Vec<str>> = .None
+    rubrics: Map<str, Option<Rubric>> = Map.new<str, Option<Rubric>>()
+}
+
+priv fn rejected_change(move message: str) -> Failure { Failure { status: 422, message } }
+
+priv fn validate_rubric(r: Rubric) -> str fails { Failure } {
+    if !valid_name(r.name) || r.version == 0 || !valid_text(r.description) || !probability(r.threshold) {
+        fail rejected_change("Invalid rubric metadata")
+    }
+    validate_questions(r.questions) ?? fail rejected_change("Invalid rubric questions")
+    "${r.name}@${r.version}"
+}
+
+priv fn model_ids(ids: Vec<str>) -> Vec<str> fails { StartupError } {
+    let unique = Vec.new<str>()
+    let seen = Set.new<str>()
+    for id in ids {
+        if !valid_name(id) { fail problem("Invalid DECISION_MODELS entry") }
+        if seen.insert(id.clone()) { unique.push(id.clone()) }
+    }
+    if unique.is_empty() { fail problem("No models configured") }
+    unique
+}
+
+priv fn restore(mut models: Models, path: str) needs { std.sys.Fs } fails { StartupError } {
+    if !(std.sys.Fs.exists(path) ?? fail problem("Cannot check DECISION_STATE_FILE")) { return }
+    let bytes = std.sys.Fs.read(path) ?? fail problem("Cannot read DECISION_STATE_FILE")
+    let saved = std.json.decode_bytes<Changes>(bytes) ?? fail problem("Invalid DECISION_STATE_FILE")
+    if saved.models is .Some(ids) {
+        models.ids = model_ids(ids) ?? fail problem("Invalid saved models")
+    }
+    for id in saved.rubrics.keys_view() {
+        let .Some(value) = saved.rubrics.get_view(id) else { fail problem("Invalid saved rubric") }
+        if value is .Some(r) {
+            let key = validate_rubric(r) ?? fail problem("Invalid saved rubric")
+            if key != id { fail problem("Mismatched saved rubric ID") }
+            models.rubrics.insert(move key, r.clone())
+        } else {
+            let _ = models.rubrics.remove(id)
+        }
+    }
+    models.changes = move saved
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RubricId { rubric: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Edit {
+    rubric: str
+    version: u64
+    description: Option<str> = .None
+    questions: Option<Map<str, Question>> = .None
+    threshold: Option<f64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ModelId { model: str }
+
+priv fn lookup(models: Models, id: str) -> Rubric fails { Failure } {
+    models.rubrics.get(id) ?? fail rejected_change("Unknown rubric version")
+}
+
+priv fn publish(mut models: Models, call: mcp.http.ToolCall) -> http.Response fails { Failure } {
+    let r = if call.name == "create_rubric" {
+        call.decode<Rubric>() ?? fail rejected_change("Invalid rubric definition")
+    } else {
+        // Option decoding alone treats an explicit null like an absent field.
+        let fields = call.decode<std.json.Value>() ?? fail rejected_change("Invalid rubric edit")
+        for key in ["description", "questions", "threshold"] {
+            if fields.get_view(key) is .Some(.Null) { fail rejected_change("Omit $key to keep its value") }
+        }
+        let edit = call.decode<Edit>() ?? fail rejected_change("Invalid rubric edit")
+        let source = lookup(models, edit.rubric)?
+        if edit.version <= source.version { fail rejected_change("Choose a higher rubric version") }
+        Rubric {
+            name: source.name, version: edit.version, description: edit.description ?? source.description,
+            questions: edit.questions ?? source.questions, threshold: edit.threshold ?? source.threshold
+        }
+    }
+    let id = validate_rubric(r)?
+    if models.rubrics.contains(id) { fail rejected_change("Duplicate rubric version") }
+    let response = call.success(r)
+    models.changes.rubrics.insert(id.clone(), .Some(r.clone()))
+    models.rubrics.insert(move id, move r)
+    response
+}
+
+priv fn update_models(mut models: Models, call: mcp.http.ToolCall) -> http.Response fails { Failure } {
+    let arg = call.decode<ModelId>() ?? fail rejected_change("Supply a model ID")
+    if !valid_name(arg.model) { fail rejected_change("Invalid model ID") }
+    if call.name == "add_model" {
+        if models.ids.contains(arg.model) { fail rejected_change("Model already configured") }
+        models.ids.push(move arg.model)
+    } else {
+        let i = models.ids.index_of(arg.model) ?? fail rejected_change("Unknown model")
+        if call.name == "remove_model" {
+            if i == 0 { fail rejected_change("Set another default before removing this model") }
+            let _ = models.ids.remove(i) ?? fail rejected_change("Unknown model")
+        } else {
+            models.ids.swap(0, i)
+        }
+    }
+    models.changes.models = .Some(models.ids.clone())
+    call.success(ModelList { models: models.ids.clone() })
+}
+
+priv fn save_changes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    match try file.write_all(bytes) {
+        .Ok(_) => file.commit()?
+        .Err(err) => { file.abort(); fail err }
+    }
+}
+
+// Serialize writers, but keep the live catalogue available during disk I/O.
+// Readers see either the previous catalogue or the committed replacement.
+priv fn manage(e: Engine, call: mcp.http.ToolCall) -> http.Response
+    needs { std.sys.Fs } fails { Failure }
+{
+    e.writer.acquire(1)
+    defer e.writer.release(1)
+    let next = e.models.with { mut models => models.clone() }
+    let response = match call.name {
+        "create_rubric" | "edit_rubric" => publish(mut next, call)?
+        "delete_rubric" => {
+            let arg = call.decode<RubricId>() ?? fail rejected_change("Supply a rubric ID")
+            if next.rubrics.remove(arg.rubric).is_none() { fail rejected_change("Unknown rubric version") }
+            next.changes.rubrics.insert(arg.rubric.clone(), .None)
+            call.success(arg)
+        }
+        "add_model" | "remove_model" | "set_default_model" => update_models(mut next, call)?
+        _ => fail invalid()
+    }
+    let encoded = std.json.encode(next.changes)
+    // A file-backed definition may already be at the decoder's nesting limit.
+    let _ = std.json.decode<Changes>(encoded) ?? fail rejected_change("Cannot reload nested rubric data")
+    save_changes(e.state_file, encoded) ?? fail Failure {
+        status: 500, message: "Cannot save changes. Check DECISION_STATE_FILE and its directory."
+    }
+    e.models.with { mut models => models = move next }
+    response
+}
