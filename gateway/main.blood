@@ -1,6 +1,6 @@
 namespace decision
 
-const VERSION: str = "0.2.1"
+const VERSION: str = "0.3.0"
 
 priv fn serve(cfg: Config, tools: mcp.http.Server)
     needs { std.sys.Host, std.tasks.Tasks, http.Client } fails { StartupError }

@@ -54,26 +54,26 @@ Swap `Q4_K_M` for `Q8_0` if you want the larger quant. If you want GPU tuning, l
 
 ## 2. Run Decision MCP
 
-Install [Decision MCP v0.2.1](https://github.com/Mentioum/decision-mcp/releases/tag/v0.2.1) on the **same machine as `llama-server`**. No Blood compiler, Python or admin access is needed. The installers verify the download and create `decision-mcp-0.2.1` in the current directory.
+Install [Decision MCP v0.3.0](https://github.com/Mentioum/decision-mcp/releases/tag/v0.3.0) on the **same machine as `llama-server`**. No Blood compiler, Python or admin access is needed. The installers verify the download and create `decision-mcp-0.3.0` in the current directory.
 
 ### Linux and macOS
 
 One command picks the right build for Linux x86-64, Linux ARM64 or Apple Silicon.
 
 ```sh
-curl -fsSL https://github.com/Mentioum/decision-mcp/releases/download/v0.2.1/install.sh | sh
+curl -fsSL https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/install.sh | sh
 ```
 
 Start the gateway on your **[Tailscale](https://tailscale.com)** IP so your other devices can reach it privately.
 
 ```sh
-cd decision-mcp-0.2.1
+cd decision-mcp-0.3.0
 ./decision-mcp --bind "$(tailscale ip -4)" --rubrics examples
 ```
 
 ### Windows x64 preview
 
-Download the [Windows ZIP](https://github.com/Mentioum/decision-mcp/releases/download/v0.2.1/decision-mcp-windows-x86_64.zip) and choose **Extract All**, or use the [PowerShell installer](INSTALL.md#windows-x64-preview). Open PowerShell in the folder containing `decision-mcp.exe`.
+Download the [Windows ZIP](https://github.com/Mentioum/decision-mcp/releases/download/v0.3.0/decision-mcp-windows-x86_64.zip) and choose **Extract All**, or use the [PowerShell installer](INSTALL.md#windows-x64-preview). Open PowerShell in the folder containing `decision-mcp.exe`.
 
 ```powershell
 .\decision-mcp.exe --bind (tailscale ip -4) --rubrics examples
@@ -81,7 +81,9 @@ Download the [Windows ZIP](https://github.com/Mentioum/decision-mcp/releases/dow
 
 The gateway prints your MCP URL, such as `http://<tailscale-ip>:8188/mcp`. Leave it running. To restart, repeat the start command from the same folder.
 
-- **No Tailscale?** Use `--bind 127.0.0.1` for local-only access or the server's private LAN address, for example `--bind 192.168.1.25`. Anyone who can reach the gateway can use it by default. Keep it off the public internet.
+**By default, anyone who can reach the gateway can change rubrics and model settings.** Keep it private and [restrict access](docs/reference.md#optional-access-controls) to trusted clients.
+
+- **No Tailscale?** Use `--bind 127.0.0.1` for local-only access or the server's private LAN address, for example `--bind 192.168.1.25`.
 - [Direct downloads, requirements and checksums](INSTALL.md#downloads) · [Build from source](INSTALL.md#build-from-source) · [Run at login](INSTALL.md#run-in-the-background-linux) · [Private HTTPS](INSTALL.md#private-https-with-tailscale-serve)
 
 ---
@@ -137,8 +139,9 @@ Start a new session and ask your agent to call **`status`** on `decisions` (chec
 
 ## More documentation
 
+- [Changelog](CHANGELOG.md) — release history and upgrade notes.
 - [Extra setup & troubleshooting (`INSTALL.md`)](INSTALL.md) — building from source, running at login, Tailscale Serve HTTPS, and common fixes.
 - [Tools, REST API & config (`docs/reference.md`)](docs/reference.md) — MCP tools, live rubric and model management, flags, and optional bearer-token / Tailscale user auth.
-- [`pkg/mcp.http`](https://github.com/Mentioum/decision-mcp/tree/v0.2.1/pkg/mcp.http) — the Blood Streamable HTTP MCP package used by this repo.
+- [`pkg/mcp.http`](https://github.com/Mentioum/decision-mcp/tree/v0.3.0/pkg/mcp.http) — the Blood Streamable HTTP MCP package used by this repo.
 
 [MIT License](LICENSE) · Clef 2 weights are Apache 2.0.

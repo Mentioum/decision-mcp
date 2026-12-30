@@ -3,7 +3,7 @@
 set -eu
 
 install_decision_mcp() {
-    version=0.2.1
+    version=0.3.0
     release="https://github.com/Mentioum/decision-mcp/releases/download/v$version"
     dest="decision-mcp-$version"
     case "$(uname -s)-$(uname -m)" in

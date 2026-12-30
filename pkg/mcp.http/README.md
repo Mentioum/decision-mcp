@@ -35,7 +35,7 @@ Package {
             name: "mcp.http"
             source: .Git {
                 url: "https://github.com/Mentioum/decision-mcp.git"
-                tag: "v0.2.1"
+                tag: "v0.3.0"
                 path: "pkg/mcp.http"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -74,7 +74,7 @@ match server.receive(req) {
 
 ## Transport contract
 
-The host chooses the route and listener, validates Host, sets request limits, and applies any access control. The echo example binds only to loopback. The adapter rejects browser Origin headers. Keep slow tool handlers off the HTTP reactor. The [decision gateway](../../gateway/http.blood) uses Blood's worker pool for this.
+The host chooses the route and listener, validates Host, sets request limits, and applies any access control. The echo example binds only to loopback. To match a custom HTTP body limit, call `server.receive_with_limit(req, max_bytes)` with a byte count up to `mcp.http.MAX_PAYLOAD_BYTES`. The adapter rejects browser Origin headers. Keep slow tool handlers off the HTTP reactor. The [decision gateway](../../gateway/http.blood) uses Blood's worker pool for this.
 
 The adapter uses Blood's `http` and `jsonrpc` packages directly. It owns the `mcp.http` namespace. Blood 0.0.26 refuses a local package nested under a fetched package's name, so this workspace does not import the separate `mcp` core.
 

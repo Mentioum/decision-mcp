@@ -50,6 +50,7 @@ def check_install():
                 for asset in (
                     "README.md",
                     "INSTALL.md",
+                    "CHANGELOG.md",
                     "LICENSE",
                     "docs/banner.png",
                     "docs/reference.md",
